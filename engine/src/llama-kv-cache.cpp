@@ -2691,7 +2691,6 @@ void llama_kv_cache::state_read_sinfo(
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
 const slot_info_vec_t *   sinfos_in) {
-    el_need(UINT32_MAX); // AMB_ELASTIC_KV: a restore writes cells directly
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
@@ -2700,6 +2699,10 @@ const slot_info_vec_t *   sinfos_in) {
     if ((flags & LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) && swa_type == LLAMA_SWA_TYPE_NONE) {
         return;
     }
+
+    // AMB_ELASTIC_KV: a restore writes cells directly; after the returns above, which write no cell (a partial restore of
+    // a hybrid model's recurrent state, e.g. a rejected speculative draft, must not take every lent span back)
+    el_need(UINT32_MAX);
 
     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));

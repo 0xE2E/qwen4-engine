@@ -2752,8 +2752,32 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                 this->params.size_n, this->params.size_m, this->params.min_hits);
     }
 
-    void begin(llama_seq_id /*seq_id*/, const llama_tokens & /*prompt*/) override {
-        // noop
+    // AMB_NGRAM_GATE=<t> (default off): every proposal is scored against the tokens that followed, used or not, into a
+    // running accuracy per sequence (reset when a request begins); a proposal is drafted only while that accuracy is at
+    // least t, else the next drafter in the chain drafts. Depends only on the sequence's own tokens, so runs repeat
+    struct gate_state {
+        float        acc = 1.0f;
+        size_t       pos = 0;   // full-sequence index of pending[0]
+        llama_tokens pending;
+    };
+    std::vector<gate_state> gate;
+    float gate_t = [] { const char * v = getenv("AMB_NGRAM_GATE"); return v ? (float) atof(v) : -1.0f; }();
+    uint64_t gate_used = 0, gate_skipped = 0;
+
+    ~common_speculative_impl_ngram_simple() override {
+        if (gate_t >= 0.0f) {
+            LOG_INF("ngram-simple: AMB_NGRAM_GATE=%.2f: %llu proposals drafted, %llu skipped\n", gate_t,
+                (unsigned long long) gate_used, (unsigned long long) gate_skipped);
+        }
+    }
+
+    void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
+        if (gate.size() < n_seq) {
+            gate.resize(n_seq);
+        }
+        if (seq_id >= 0 && (size_t) seq_id < gate.size()) {
+            gate[seq_id] = gate_state{};
+        }
     }
 
     bool process(const common_batch & /*batch*/) override {
@@ -2763,6 +2787,9 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         assert(dparams.size() == n_seq);
+        if (gate.size() < n_seq) {
+            gate.resize(n_seq);
+        }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
@@ -2770,7 +2797,36 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
                 continue;
             }
 
-            *dp.result = common_ngram_simple_draft(config, *dp.prompt, dp.id_last);
+            const llama_tokens & toks = *dp.prompt;
+            *dp.result = common_ngram_simple_draft(config, toks, dp.id_last);
+
+            if (gate_t < 0.0f) {
+                continue;
+            }
+            gate_state & g = gate[seq_id];
+            if (!g.pending.empty()) {
+                // the full sequence is now toks + id_last: score the matching prefix of the pending proposal
+                size_t k = 0;
+                for (; k < g.pending.size(); ++k) {
+                    const size_t p = g.pos + k;
+                    const llama_token t = p < toks.size() ? toks[p] : (p == toks.size() ? dp.id_last : LLAMA_TOKEN_NULL);
+                    if (t == LLAMA_TOKEN_NULL || t != g.pending[k]) {
+                        break;
+                    }
+                }
+                g.acc = 0.7f*g.acc + 0.3f*((float) k / (float) g.pending.size());
+                g.pending.clear();
+            }
+            if (!dp.result->empty()) {
+                g.pending = *dp.result;
+                g.pos     = toks.size() + 1; // the proposal continues after id_last
+                if (g.acc < gate_t) {
+                    dp.result->clear();
+                    gate_skipped++;
+                } else {
+                    gate_used++;
+                }
+            }
         }
     }
 

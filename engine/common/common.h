@@ -427,7 +427,17 @@ struct common_params_speculative {
                    t == COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR;
         });
 
-        return needs_rs_seq ? draft.n_max : 0u;
+        if (!needs_rs_seq) {
+            return 0u;
+        }
+        // AMB: an n-gram drafter chained before the model drafter can propose longer drafts than draft.n_max; size the
+        // recurrent snapshots for the longest, or such drafts take the checkpoint restore + replay path on every rejection
+        uint32_t n = (uint32_t) std::max(draft.n_max, 0);
+        for (const auto t : types) {
+            if (t == COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE) { n = std::max<uint32_t>(n, ngram_simple.size_m); }
+            if (t == COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K)  { n = std::max<uint32_t>(n, ngram_map_k.size_m); }
+        }
+        return n;
     }
 };
 
