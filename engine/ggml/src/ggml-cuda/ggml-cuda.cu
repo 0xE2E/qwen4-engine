@@ -1689,6 +1689,38 @@ static bool ggml_backend_cuda_elastic_map_new(ggml_backend_buffer_t buffer, cons
 #endif
 }
 
+// AMB_ELASTIC_KV: new physical memory for n runs of unmapped chunks, run i = [heads[i], heads[i] + lens[i]) as one
+// mapping (one handle, so it can later move as a whole), zero filled
+static bool ggml_backend_cuda_elastic_map_spans(ggml_backend_buffer_t buffer, const size_t * heads, const size_t * lens, size_t n) {
+    ggml_cuda_elastic_mem * m = ggml_backend_cuda_buffer_elastic(buffer);
+    if (m == nullptr) {
+        return false;
+    }
+#if defined(GGML_USE_VMM)
+    ggml_cuda_set_device(m->device);
+    for (size_t i = 0; i < n; ++i) {
+        const size_t c = heads[i];
+        const size_t k = lens[i];
+        bool free_run = k > 0 && c + k <= m->mapped.size();
+        for (size_t j = 0; free_run && j < k; ++j) {
+            free_run = !m->mapped[c + j];
+        }
+        if (!free_run || !ggml_cuda_elastic_create_map(m, c, k) || !ggml_cuda_elastic_set_access(m, c, k)) {
+            GGML_LOG_ERROR("%s: mapping chunks [%zu, %zu) failed\n", __func__, c, c + k);
+            return false;
+        }
+        CUDA_CHECK(cudaMemsetAsync((void *) (m->base + c*m->gran), 0, k*m->gran, cudaStreamPerThread));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    return true;
+#else
+    GGML_UNUSED(heads);
+    GGML_UNUSED(lens);
+    GGML_UNUSED(n);
+    return false;
+#endif
+}
+
 // move n whole mappings: the mapping whose head is src_heads[i] (k chunks) goes to the unmapped chunks
 // [dst_starts[i], dst_starts[i] + k) of dst. Synchronizes the device first (no kernel or copy may still use the memory
 // that changes owner); zero: the moved memory is zero filled at its destination. *n_calls (if given) += driver calls
@@ -6197,6 +6229,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_elastic_map_new") == 0) {
         return (void *)ggml_backend_cuda_elastic_map_new;
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_map_spans") == 0) {
+        return (void *)ggml_backend_cuda_elastic_map_spans;
     }
     if (strcmp(name, "ggml_backend_cuda_elastic_move_spans") == 0) {
         return (void *)ggml_backend_cuda_elastic_move_spans;

@@ -14,6 +14,124 @@
 #include <stdexcept>
 #include <unordered_map>
 
+//
+// AMB_ELASTIC_KV (default off; asked by llama_context for the qwen4exp target context with AMB_ELASTIC_KV=1 and
+// AMB_ELASTIC_COMPUTE=1): the K/V tensors of a single-stream, offloaded cache with untransposed V lie on one elastic
+// (CUDA VMM) buffer, each tensor at a span-aligned address and mapped in spans of el_span bytes (one handle each; the
+// last span of a tensor ends at its allocation size rounded up to the chunk size). Cell c of a tensor is the row at
+// c*row bytes, so the spans above a cell index hold no cell below it. llama_context lends those spans to the MoE cache
+// at a decode entry and sets the limit; every path that writes cells or reads past the cells in use calls el_need
+// first, which takes everything back (zero filled) before anything touches the memory.
+//
+
+static thread_local size_t                        g_el_kv_span = 0;
+static thread_local std::vector<llama_kv_cache *> g_el_kv_made;
+
+void llama_kv_cache::el_request(size_t span_bytes) {
+    g_el_kv_span = span_bytes;
+    g_el_kv_made.clear();
+}
+
+std::vector<llama_kv_cache *> llama_kv_cache::el_collect() {
+    std::vector<llama_kv_cache *> res;
+    res.swap(g_el_kv_made);
+    g_el_kv_span = 0;
+    return res;
+}
+
+uint32_t llama_kv_cache::el_used() const {
+    return v_cells[0].used_max_p1();
+}
+
+std::vector<size_t> llama_kv_cache::el_heads_above(uint32_t keep_cells) const {
+    std::vector<size_t> res;
+    if (el_buf == nullptr) {
+        return res;
+    }
+    for (const el_region & r : el_regions) {
+        const size_t keep  = std::min(r.bytes, (size_t) keep_cells*r.row);
+        const size_t first = (keep + el_span - 1)/el_span*el_span; // the first span that starts at or above keep
+        for (size_t o = first; o < r.bytes; o += el_span) {
+            const size_t c = (r.off + o)/el_gran;
+            if (el_span_of(el_buf, c) > 0) {
+                res.push_back(c);
+            }
+        }
+    }
+    return res;
+}
+
+bool llama_kv_cache::el_alloc(ggml_context * ctx, ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto get = [&](const char * name) { return reg ? ggml_backend_reg_get_proc_address(reg, name) : nullptr; };
+    auto granularity = (size_t (*)(ggml_backend_buffer_type_t)) get("ggml_backend_cuda_elastic_granularity");
+    auto reserve     = (ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t)) get("ggml_backend_cuda_elastic_buffer_reserve");
+    auto map_spans   = (bool (*)(ggml_backend_buffer_t, const size_t *, const size_t *, size_t)) get("ggml_backend_cuda_elastic_map_spans");
+    el_span_of       = (size_t (*)(ggml_backend_buffer_t, size_t)) get("ggml_backend_cuda_elastic_span_of");
+    const size_t gran = granularity && reserve && map_spans && el_span_of ? granularity(buft) : 0;
+    if (gran == 0) {
+        return false;
+    }
+    const size_t span = std::max(gran, (g_el_kv_span + gran - 1)/gran*gran);
+    std::vector<std::pair<ggml_tensor *, size_t>> place;
+    std::vector<el_region> regions;
+    size_t va = 0;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src != nullptr) {
+            continue;
+        }
+        const size_t off = (va + span - 1)/span*span;
+        const size_t sz  = ggml_backend_buft_get_alloc_size(buft, t);
+        place.push_back({ t, off });
+        regions.push_back({ off, sz, t->nb[1] });
+        va = off + sz;
+    }
+    va = (va + gran - 1)/gran*gran;
+    ggml_backend_buffer_t buf = reserve(buft, va);
+    if (buf == nullptr) {
+        return false;
+    }
+    std::vector<size_t> heads, lens;
+    for (const el_region & r : regions) {
+        const size_t c0 = r.off/gran;
+        const size_t c1 = (r.off + r.bytes + gran - 1)/gran;
+        for (size_t c = c0; c < c1; c += span/gran) {
+            heads.push_back(c);
+            lens.push_back(std::min(span/gran, c1 - c));
+        }
+    }
+    if (!map_spans(buf, heads.data(), lens.data(), heads.size())) {
+        ggml_backend_buffer_free(buf);
+        return false;
+    }
+    char * base = (char *) ggml_backend_buffer_get_base(buf);
+    for (const auto & [t, off] : place) {
+        if (ggml_backend_tensor_alloc(buf, t, base + off) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buf);
+            return false;
+        }
+    }
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->view_src != nullptr && t->buffer == nullptr && ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buf);
+            return false;
+        }
+    }
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_ANY);
+    el_buf     = buf;
+    el_gran    = gran;
+    el_span    = span;
+    el_regions = std::move(regions);
+    size_t mapped = 0;
+    for (size_t k : lens) {
+        mapped += k*gran;
+    }
+    LLAMA_LOG_INFO("%s: amb_elastic_kv: %zu tensors on an elastic buffer: %zu spans of <= %.0f MiB, %.2f MiB mapped (%.2f MiB of addresses)\n",
+            __func__, el_regions.size(), heads.size(), span/1024.0/1024.0, mapped/1024.0/1024.0, va/1024.0/1024.0);
+    return true;
+}
+
 static bool ggml_is_power_of_2(int n) {
     return (n & (n - 1)) == 0;
 }
@@ -274,7 +392,20 @@ llama_kv_cache::llama_kv_cache(
     }
 
     // allocate the tensors and initialize the buffers to avoid NaNs in the padding
+    const bool el_try = g_el_kv_span > 0 && !no_alloc && offload && !other && n_stream == 1 && !v_trans && ctx_map.size() == 1;
+    if (g_el_kv_span > 0 && !el_try) {
+        LLAMA_LOG_WARN("%s: amb_elastic_kv: refused for this cache (needs one offloaded stream, untransposed V, own cells); plain buffers\n", __func__);
+    }
     for (auto & [buft, ctx] : ctx_map) {
+        if (el_try) {
+            if (el_alloc(ctx.get(), buft)) {
+                ctxs_bufs.bufs.emplace_back(std::move(ctx), ggml_backend_buffer_ptr(el_buf));
+                g_el_kv_made.push_back(this);
+                LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB (elastic)\n", __func__, ggml_backend_buffer_name(el_buf), ggml_backend_buffer_get_size(el_buf)/1024.0/1024.0);
+                continue;
+            }
+            LLAMA_LOG_WARN("%s: amb_elastic_kv: the elastic buffer could not be made; plain buffers\n", __func__);
+        }
         ggml_backend_buffer_t buf = ctxs_bufs.emplace(std::move(ctx), buft, "kv cache");
 
         LLAMA_LOG_INFO("%s: %10s KV buffer size = %8.2f MiB\n", __func__, ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
@@ -428,6 +559,7 @@ void llama_kv_cache::clear(bool data) {
     }
 
     if (data) {
+        el_need(UINT32_MAX); // AMB_ELASTIC_KV: the whole buffer mapped before it is cleared
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
         }
@@ -889,6 +1021,7 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
     }
 
     if (do_shift) {
+        el_need(UINT32_MAX); // AMB_ELASTIC_KV: the shift graph rotates every cell
         if (!get_can_shift()) {
             GGML_ABORT("The current KV cache / model configuration does not support K-shift");
         }
@@ -1151,6 +1284,18 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;
+    }
+
+    // AMB_ELASTIC_KV: the cells this ubatch writes, and the padded range the attention reads (get_n_kv pads to 256),
+    // mapped before anything is written
+    if (el_buf != nullptr) {
+        uint32_t c_max = el_used();
+        for (const auto & v : sinfo.idxs) {
+            for (const uint32_t c : v) {
+                c_max = std::max(c_max, c + 1);
+            }
+        }
+        el_need(c_max + 256);
     }
 
     // keep track of the max sequence position that we would overwrite with this ubatch
@@ -2546,6 +2691,7 @@ void llama_kv_cache::state_read_sinfo(
   llama_state_seq_flags   flags,
       slot_info_vec_t *   sinfos_out,
 const slot_info_vec_t *   sinfos_in) {
+    el_need(UINT32_MAX); // AMB_ELASTIC_KV: a restore writes cells directly
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         return;

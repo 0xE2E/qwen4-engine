@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "llama-kv-cache.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -13,6 +14,8 @@
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
+
+bool amb_env_is_1(const char * name); // "1" exactly, defined below
 
 #include <algorithm>
 #include <chrono>
@@ -561,7 +564,25 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
+        // AMB_ELASTIC_KV: asked for the qwen4exp target context only (see el_cmp_give); the caches decide if they can
+        const bool el_kv_req = amb_env_is_1("AMB_ELASTIC_KV") && amb_env_is_1("AMB_ELASTIC_COMPUTE") && !model.no_alloc() &&
+            model.arch == LLM_ARCH_QWEN4EXP && cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && cparams.ctx_other == nullptr &&
+            cparams.moe_cache_size > 0;
+        if (el_kv_req) {
+            const char * v = getenv("AMB_ELASTIC_KV_SPAN_MIB");
+            llama_kv_cache::el_request((size_t) std::clamp<long long>(v != nullptr && *v != '\0' ? atoll(v) : 8, 2, 256)*1024*1024);
+        }
         memory.reset(model.create_memory(params_mem, cparams));
+        if (el_kv_req) {
+            el_kv = llama_kv_cache::el_collect();
+            const char * v = getenv("AMB_ELASTIC_KV_MARGIN");
+            el_kv_margin = (uint32_t) std::clamp<long long>(v != nullptr && *v != '\0' ? atoll(v) : 2048, 256, 1 << 20);
+            for (llama_kv_cache * kv : el_kv) {
+                kv->el_set_need(el_kv_need_cb, this);
+            }
+            LLAMA_LOG_INFO("%s: amb_elastic_kv: AMB_ELASTIC_KV=1: %zu KV caches on elastic buffers, margin %u cells\n", __func__,
+                    el_kv.size(), el_kv_margin);
+        }
     }
 
     // init backends
@@ -638,6 +659,10 @@ llama_context::llama_context(
             if (el && !model.no_alloc()) {
                 const char * v = getenv("AMB_ELASTIC_COMPUTE_VA_MIB");
                 el_va = (size_t) std::clamp<long long>(v != nullptr && *v != '\0' ? atoll(v) : 3072, 64, 1 << 16)*1024*1024;
+                // AMB_ELASTIC_KV: room in the bank tails for every KV span too (addresses only)
+                for (llama_kv_cache * kv : el_kv) {
+                    el_va += ggml_backend_buffer_get_size(kv->el_buffer());
+                }
             }
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share,
                 el, el_va);
@@ -2573,7 +2598,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // compute buffer (after the memory update above, whose graphs may need it)
     if (el_cmp) {
         if (n_tokens_all <= (uint32_t) el_cmp->small_max) {
-            el_cmp_give();
+            el_cmp_give(n_tokens_all);
         }
         if (el_cmp->stats_every > 0 && ++el_cmp->n_batches % (uint64_t) el_cmp->stats_every == 0) {
             el_cmp_log("periodic");
@@ -3379,7 +3404,7 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 // AMB_MOE_BIGBATCH_FULL=1:   a large-batch expert tensor with >= 90% of its experts selected is uploaded whole
 // AMB_MOE_BATCH_COPY_BIG=1:  the host uploads of a large-batch expert tensor go out in one batched copy call
 // AMB_MOE_STATS=N (N > 0):   one line of large-batch copy statistics per graph compute (see also llama-moe-cache.cpp)
-static bool amb_env_is_1(const char * name) {
+bool amb_env_is_1(const char * name) {
     const char * v = getenv(name);
     return v != nullptr && strcmp(v, "1") == 0;
 }
@@ -4117,7 +4142,7 @@ void llama_context::el_cmp_measure_keep(const llama_memory_context_i * mctx) {
             (long long) el_cmp->small_max);
 }
 
-void llama_context::el_cmp_give() {
+void llama_context::el_cmp_give(uint32_t n_tokens) {
     if (!el_cmp || el_cmp->off || el_cmp->keep == 0 || !sched || moe_cache->elastic_lent() > 0) {
         return;
     }
@@ -4132,7 +4157,16 @@ void llama_context::el_cmp_give() {
     }
     const int64_t t0 = ggml_time_us();
     // the keep region and one guard chunk (reads past the end of a tensor) stay mapped
-    if (moe_cache->elastic_lend(buf, el_cmp->keep/el_cmp->gran + 1) == 0) {
+    const size_t lent_cmp = moe_cache->elastic_lend(buf, el_cmp->keep/el_cmp->gran + 1);
+    // AMB_ELASTIC_KV: the KV spans above the cells in use + this batch + the margin; until the take, every path that
+    // touches a cell at or above that limit takes everything back first (llama_kv_cache::el_need)
+    el_kv_lent = 0;
+    for (llama_kv_cache * kv : el_kv) {
+        const uint32_t keep = kv->el_used() + n_tokens + el_kv_margin;
+        kv->el_set_limit(keep);
+        el_kv_lent += moe_cache->elastic_lend_heads(kv->el_buffer(), kv->el_heads_above(keep), true);
+    }
+    if (lent_cmp == 0 && el_kv_lent == 0) {
         return;
     }
     el_cmp->ms_lend += (ggml_time_us() - t0)/1000.0;
@@ -4156,6 +4190,10 @@ void llama_context::el_cmp_take(const char * why) {
     }
     const int64_t t0 = ggml_time_us();
     el_cmp->dropped += moe_cache->elastic_take();
+    for (llama_kv_cache * kv : el_kv) {
+        kv->el_set_limit(UINT32_MAX);
+    }
+    el_kv_lent = 0;
     el_cmp->ms_take += (ggml_time_us() - t0)/1000.0;
     el_cmp->n_take++;
     if (el_cmp->n_take <= 4 || el_cmp->n_take % 32 == 0) {
@@ -4163,13 +4201,21 @@ void llama_context::el_cmp_take(const char * why) {
     }
 }
 
+// a KV cache is about to touch a cell past its mapped ones: everything back now (the device is synchronized first)
+void llama_context::el_kv_need_cb(void * ud) {
+    auto * lctx = static_cast<llama_context *>(ud);
+    lctx->el_kv_n_need++;
+    lctx->el_cmp_take("take (kv growth)");
+}
+
 void llama_context::el_cmp_log(const char * event) const {
     const el_cmp_state & e = *el_cmp;
     LLAMA_LOG_INFO("amb_elastic_compute: %s: keep=%.1f MiB lent=%.1f MiB gives=%llu takes=%llu net=%llu give_ms_avg=%.2f "
-            "take_ms_avg=%.2f experts_dropped=%llu%s cache: %s\n", event, e.keep/1024.0/1024.0,
+            "take_ms_avg=%.2f experts_dropped=%llu kv_lent=%.1f MiB kv_takes=%llu%s cache: %s\n", event, e.keep/1024.0/1024.0,
             moe_cache->elastic_lent()/1024.0/1024.0, (unsigned long long) e.n_lend, (unsigned long long) e.n_take,
             (unsigned long long) e.n_net, e.n_lend ? e.ms_lend/e.n_lend : 0.0, e.n_take ? e.ms_take/e.n_take : 0.0,
-            (unsigned long long) e.dropped, e.off ? " (disabled)" : "", moe_cache->elastic_describe().c_str());
+            (unsigned long long) e.dropped, el_kv_lent/1024.0/1024.0, (unsigned long long) el_kv_n_need, e.off ? " (disabled)" : "",
+            moe_cache->elastic_describe().c_str());
 }
 
 // after every allocation of the scheduler (addresses set, nothing written yet)

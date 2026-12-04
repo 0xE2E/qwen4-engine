@@ -93,6 +93,9 @@ public:
     // the device, zero filled at the bank tails, their slots become active), returns the bytes lent
     size_t elastic_lendable(ggml_backend_buffer_t buf, size_t first_chunk) const;
     size_t elastic_lend(ggml_backend_buffer_t buf, size_t first_chunk);
+    // AMB_ELASTIC_KV: lend the mappings of another elastic buffer of the device by their head chunks (any order; the
+    // ones nothing has room for stay); zero_back: zero filled when taken back. Returns the bytes lent
+    size_t elastic_lend_heads(ggml_backend_buffer_t buf, const std::vector<size_t> & heads, bool zero_back);
     // every lent span back to the buffer it came from: synchronizes the device, parks the slots on them (the experts in
     // them are dropped), maps them back zero filled; returns the experts dropped
     size_t elastic_take();

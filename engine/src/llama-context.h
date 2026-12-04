@@ -19,6 +19,7 @@
 struct llama_model;
 class llama_batch_allocr;
 class llama_moe_cache;
+class llama_kv_cache;
 
 class llama_io_read_i;
 class llama_io_write_i;
@@ -508,9 +509,18 @@ private:
     };
     std::unique_ptr<el_cmp_state> el_cmp;
 
+    // AMB_ELASTIC_KV=1 (default off, needs AMB_ELASTIC_COMPUTE=1): the KV/indexer caches of the target context on
+    // elastic buffers; at the same decode entries as the compute buffer, their spans above the cells in use + a margin
+    // are lent to the MoE cache too, and come back with it (see llama-context.cpp)
+    std::vector<llama_kv_cache *> el_kv;
+    uint32_t el_kv_margin = 2048; // AMB_ELASTIC_KV_MARGIN: cells kept mapped above the cells in use + the batch
+    uint64_t el_kv_n_need = 0;    // takes asked by a KV cache (growth past the mapped cells)
+    size_t   el_kv_lent   = 0;    // bytes lent by the KV caches at the last give
+    static void el_kv_need_cb(void * ud);
+
     void el_cmp_init();
     void el_cmp_measure_keep(const llama_memory_context_i * mctx);
-    void el_cmp_give();
+    void el_cmp_give(uint32_t n_tokens);
     void el_cmp_take(const char * why);
     void el_cmp_disable(const char * why);
     void el_cmp_log(const char * event) const;

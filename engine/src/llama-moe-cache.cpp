@@ -639,13 +639,23 @@ struct llama_moe_cache::impl {
     static constexpr size_t el_poison_head = 512; // the MMQ over-read into the next slot head reads zeros as before
 
     struct el_span {
-        size_t  head;  // first chunk in el_src
+        size_t  head;  // first chunk in src
         size_t  start; // first chunk in the bank range
         size_t  k;     // chunks
         int32_t ig, ib;
+        ggml_backend_buffer_t src; // the buffer it belongs to (the compute buffer, or an AMB_ELASTIC_KV buffer)
+        bool    zero_back;         // zero filled when it goes back (KV cells read under the mask must be finite)
     };
-    std::vector<el_span>  el_spans;         // lent, in lending order
-    ggml_backend_buffer_t el_src = nullptr; // the buffer they belong to
+    std::vector<el_span>  el_spans; // lent, in lending order
+
+    bool el_lent_from(ggml_backend_buffer_t src) const {
+        for (const el_span & s : el_spans) {
+            if (s.src == src) {
+                return true;
+            }
+        }
+        return false;
+    }
     uint64_t el_dropped = 0, el_n_lend = 0, el_n_take = 0, el_checks = 0, el_poisoned = 0;
 
     int32_t el_active(const group & g) const {
@@ -750,7 +760,7 @@ struct llama_moe_cache::impl {
     }
 
     size_t el_lendable(ggml_backend_buffer_t src, size_t first) const {
-        if (!el_live || !el_spans.empty() || el_fns.n_chunks(src) == 0) {
+        if (!el_live || el_lent_from(src) || el_fns.n_chunks(src) == 0) {
             return 0;
         }
         size_t res = 0;
@@ -789,10 +799,17 @@ struct llama_moe_cache::impl {
     // spans onto the bank tails: each to the group that borrowed least for the size of its experts (among those with a
     // bank that has room for it), in it to the bank that limits its slots; stops at the first span nothing has room for
     size_t el_lend(ggml_backend_buffer_t src, size_t first) {
-        if (!el_live || !el_spans.empty() || el_fns.n_chunks(src) == 0) {
+        if (!el_live || el_lent_from(src) || el_fns.n_chunks(src) == 0) {
             return 0;
         }
-        const std::vector<size_t> heads = el_heads(src, first);
+        return el_lend_heads(src, el_heads(src, first), false);
+    }
+
+    // the mappings of src whose heads are given, in this order, onto the bank tails (see el_lend)
+    size_t el_lend_heads(ggml_backend_buffer_t src, const std::vector<size_t> & heads, bool zero_back) {
+        if (!el_live || heads.empty()) {
+            return 0;
+        }
         std::vector<size_t> src_heads;
         std::vector<size_t> dst;
         size_t chunks = 0;
@@ -829,7 +846,7 @@ struct llama_moe_cache::impl {
             auto & b = g.eb[bi];
             const size_t start = b.off/el_gran + b.m;
             b.m += k;
-            el_spans.push_back({ h, start, k, gi, bi });
+            el_spans.push_back({ h, start, k, gi, bi, src, zero_back });
             src_heads.push_back(h);
             dst.push_back(start);
             chunks += k;
@@ -841,7 +858,6 @@ struct llama_moe_cache::impl {
         if (!el_fns.move_spans(src, src_heads.data(), devices[0].buf.get(), dst.data(), dst.size(), true, nullptr)) {
             GGML_ABORT("amb_elastic: moving %zu spans into the MoE cache failed (driver error)", dst.size());
         }
-        el_src = src;
         el_n_lend++;
         el_activate();
         return chunks*el_gran;
@@ -854,14 +870,10 @@ struct llama_moe_cache::impl {
         // the kernels of the last graph may still read the banks and its miss uploads write them, and with
         // AMB_MOE_PINNED_MAPS kernels read the host slot maps: slots and maps change only on an idle device
         el_fns.sync(devices[0].buf.get());
-        std::vector<size_t> starts;
-        std::vector<size_t> heads;
         for (auto it = el_spans.rbegin(); it != el_spans.rend(); ++it) {
             auto & b = groups[it->ig].eb[it->ib];
             GGML_ASSERT(it->start + it->k == b.off/el_gran + b.m && "amb_elastic: a lent span is not at the top of its bank");
             b.m -= it->k;
-            starts.push_back(it->start);
-            heads.push_back(it->head);
         }
         // park the slots on these spans before they are unmapped (host only, the device is idle)
         size_t dropped = 0;
@@ -871,12 +883,27 @@ struct llama_moe_cache::impl {
                 el_verify(g, "take");
             }
         }
-        // no zero fill on the way back: the compute buffer's tensors are written before they are read
-        if (!el_fns.move_spans(devices[0].buf.get(), starts.data(), el_src, heads.data(), heads.size(), false, nullptr)) {
-            GGML_ABORT("amb_elastic: moving %zu spans out of the MoE cache failed (driver error)", heads.size());
+        // per source buffer; no zero fill for the compute buffer (its tensors are written before they are read), zero fill
+        // for KV buffers (cells past the ones in use are read under the mask and must hold finite values)
+        while (!el_spans.empty()) {
+            ggml_backend_buffer_t src = el_spans.front().src;
+            const bool zero = el_spans.front().zero_back;
+            std::vector<size_t> starts;
+            std::vector<size_t> heads;
+            std::vector<el_span> rest;
+            for (const el_span & sp : el_spans) {
+                if (sp.src == src) {
+                    starts.push_back(sp.start);
+                    heads.push_back(sp.head);
+                } else {
+                    rest.push_back(sp);
+                }
+            }
+            if (!el_fns.move_spans(devices[0].buf.get(), starts.data(), src, heads.data(), heads.size(), zero, nullptr)) {
+                GGML_ABORT("amb_elastic: moving %zu spans out of the MoE cache failed (driver error)", heads.size());
+            }
+            el_spans.swap(rest);
         }
-        el_spans.clear();
-        el_src = nullptr;
         el_dropped += dropped;
         el_n_take++;
         return dropped;
@@ -1927,6 +1954,10 @@ ggml_backend_buffer_type_t llama_moe_cache::elastic_compute_buft(ggml_backend_bu
 
 size_t llama_moe_cache::elastic_lendable(ggml_backend_buffer_t buf, size_t first_chunk) const {
     return pimpl->el_lendable(buf, first_chunk);
+}
+
+size_t llama_moe_cache::elastic_lend_heads(ggml_backend_buffer_t buf, const std::vector<size_t> & heads, bool zero_back) {
+    return pimpl->el_lend_heads(buf, heads, zero_back);
 }
 
 size_t llama_moe_cache::elastic_lend(ggml_backend_buffer_t buf, size_t first_chunk) {

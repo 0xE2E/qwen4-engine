@@ -10,11 +10,11 @@ sessions (tool calls and reasoning included), greedy decoding, 400 generated tok
 |---|---:|---:|---:|---:|
 | Unsloth llama.cpp b12966, default (`--fit`, `--moe-cache-mib auto`) | 444 | 57.3 | 479 | 58.4 |
 | Unsloth llama.cpp b12966, tuned flags + MTP (2 draft tokens) | 1,705 | 93.9 | 1,599 | 90.5 |
-| **qwen4-engine, exact profile (no drafter)** | **4,800** | **90.9** | **4,390** | **89.7** |
-| **qwen4-engine, MTP profile (2 draft tokens)** | **4,442** | **123.1** | **4,020** | **113.7** |
+| **qwen4-engine, exact profile (no drafter)** | **4,837** | **93.3** | **4,390** | **90.4** |
+| **qwen4-engine, MTP profile (2 draft tokens)** | **4,478** | **127.1** | **4,021** | **117.7** |
 
-tok/s. Against the default: prefill **10x**, decode **2.1x**. A 119,901-token prompt at the 128k window runs at
-4,049 tok/s prefill and 106 tok/s decode (MTP profile).
+tok/s. Against the default: prefill **10x**, decode **2.2x**. A 119,901-token prompt at the 128k window runs at
+4,037 tok/s prefill and 112 tok/s decode (MTP profile).
 
 Built on [Unsloth's llama.cpp](https://github.com/unslothai/llama.cpp) with the method from
 [The Art of Moving Bytes](https://0xe2e.github.io/qwen-next-blog/), also used in
@@ -53,6 +53,10 @@ VRAM. So the work is about which bytes sit in VRAM and when the rest move.
   freed VRAM goes to the expert cache.
 - **Compute buffer lent to the cache** (`AMB_ELASTIC_COMPUTE`): while only small decode graphs run, 1.38 GB of the
   compute buffer is mapped into the expert cache (CUDA virtual memory) and taken back before any large batch.
+- **Idle KV lent to the cache** (`AMB_ELASTIC_KV`): the KV and indexer caches sit on virtual memory in 8 MiB spans;
+  while decoding, the spans above the cells in use (plus a 2,048-cell margin) are mapped into the expert cache too, and
+  come back zero filled before any cell past that limit is written or read. At ~42k tokens of a 128k window that is
+  about 2 GB more cache: hit rate 87.9% -> 91.4%.
 - **MTP drafting that stays cheap**: the built-in MTP head runs only on the rows it needs (`AMB_MTP_CROP`), with a small
   draft micro-batch (`AMB_MTP_UBATCH`), and reads its experts through the main expert cache (`AMB_MTP_SHARED_CACHE`).
 - **Small-K matvec** (`AMB_MMVQ_F32_SMALLK`): narrower thread groups for the Q8_0 projections with short rows.

@@ -279,7 +279,43 @@ public:
     // note: used by n-gram input embeddings
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
+    // AMB_ELASTIC_KV (default off, see llama-kv-cache.cpp): the K/V tensors on one elastic (CUDA VMM) buffer, each
+    // tensor at a span-aligned address and mapped in spans, so the spans that hold only cells at or above some index
+    // can be lent to the MoE cache while unused. llama_context asks for it around create_memory (thread local) and
+    // collects the caches that took it
+    static void el_request(size_t span_bytes);   // 0: off
+    static std::vector<llama_kv_cache *> el_collect(); // the caches made elastic since el_request, and clears the request
+    bool el_enabled() const { return el_buf != nullptr; }
+    ggml_backend_buffer_t el_buffer() const { return el_buf; }
+    uint32_t el_used() const;                    // cells up to the last one in use
+    // the head chunks of the mapped spans whose bytes all belong to cells >= keep_cells
+    std::vector<size_t> el_heads_above(uint32_t keep_cells) const;
+    // every cell index < limit is mapped; a write or read past it calls el_need_fn first (which takes the spans back
+    // and resets the limit to UINT32_MAX)
+    void el_set_limit(uint32_t limit) { el_limit = limit; }
+    void el_set_need(void (*fn)(void *), void * ud) { el_need_fn = fn; el_need_ud = ud; }
+
 private:
+    ggml_backend_buffer_t el_buf = nullptr; // owned by ctxs_bufs
+    size_t el_gran = 0;
+    struct el_region {
+        size_t off;   // bytes from the buffer base, span aligned
+        size_t bytes; // allocation size of the tensor
+        size_t row;   // bytes per cell
+    };
+    std::vector<el_region> el_regions;
+    size_t   el_span  = 0;
+    uint32_t el_limit = UINT32_MAX;
+    void (*el_need_fn)(void *) = nullptr;
+    void * el_need_ud = nullptr;
+    size_t (*el_span_of)(ggml_backend_buffer_t, size_t) = nullptr;
+    void el_need(uint32_t cells) {
+        if (cells > el_limit && el_need_fn != nullptr) {
+            el_need_fn(el_need_ud);
+        }
+    }
+    bool el_alloc(ggml_context * ctx, ggml_backend_buffer_type_t buft);
+
     const llama_model & model;
     const llama_hparams & hparams;
 
