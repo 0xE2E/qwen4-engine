@@ -10,11 +10,11 @@ sessions (tool calls and reasoning included), greedy decoding, 400 generated tok
 |---|---:|---:|---:|---:|
 | Unsloth llama.cpp b12966, default (`--fit`, `--moe-cache-mib auto`) | 444 | 57.3 | 479 | 58.4 |
 | Unsloth llama.cpp b12966, tuned flags + MTP (2 draft tokens) | 1,705 | 93.9 | 1,599 | 90.5 |
-| **qwen4-engine, exact profile (no drafter)** | **4,837** | **93.3** | **4,390** | **90.4** |
-| **qwen4-engine, MTP profile (2 draft tokens)** | **4,478** | **127.1** | **4,021** | **117.7** |
+| **qwen4-engine, exact profile (no drafter)** | **4,822** | **102.9** | **4,390** | **99.8** |
+| **qwen4-engine, MTP profile (2 draft tokens)** | **4,497** | **136.4** | **4,012** | **126.1** |
 
-tok/s. Against the default: prefill **10x**, decode **2.2x**. A 119,901-token prompt at the 128k window runs at
-4,037 tok/s prefill and 112 tok/s decode (MTP profile).
+tok/s. Against the default: prefill **10x**, decode **2.4x**. A 119,901-token prompt at the 128k window runs at
+4,044 tok/s prefill and 119 tok/s decode (MTP profile).
 
 Built on [Unsloth's llama.cpp](https://github.com/unslothai/llama.cpp) with the method from
 [The Art of Moving Bytes](https://0xe2e.github.io/qwen-next-blog/), also used in
@@ -59,6 +59,9 @@ VRAM. So the work is about which bytes sit in VRAM and when the rest move.
   about 2 GB more cache: hit rate 87.9% -> 91.4%.
 - **MTP drafting that stays cheap**: the built-in MTP head runs only on the rows it needs (`AMB_MTP_CROP`), with a small
   draft micro-batch (`AMB_MTP_UBATCH`), and reads its experts through the main expert cache (`AMB_MTP_SHARED_CACHE`).
+- **Expert ids published to host memory** (`AMB_MOE_PUBLISH`): in decode, each MoE layer's selected experts are copied
+  by the graph into mapped pinned host memory and the host waits on that memory, instead of a full stream
+  synchronization plus a device-to-host copy (~40 us -> a few us per layer, ~40 layers per token).
 - **Small-K matvec** (`AMB_MMVQ_F32_SMALLK`): narrower thread groups for the Q8_0 projections with short rows.
 
 The exact profile produces bit-identical tokens to the engine with every switch off. With MTP, accepted tokens follow

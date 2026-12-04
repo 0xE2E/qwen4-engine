@@ -3987,6 +3987,10 @@ void llama_context::pf_overlap_graph_end() {
 // AMB_PF_NOSYNC: the scheduler may skip its synchronization before the copy callback of a source the ring will handle
 bool llama_context::sched_copy_nosync(const ggml_tensor * src, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
+    // AMB_MOE_PUBLISH: the slot-map callback waits for the published ids or synchronizes itself
+    if (lctx->moe_cache_p() != nullptr && lctx->moe_cache_p()->publish_owns(src)) {
+        return true;
+    }
     pf_overlap_state * po = lctx->pf_overlap.get();
     if (po == nullptr || !po->nosync || !po->active || po->broken || po->src_count.count(src) == 0) {
         return false;

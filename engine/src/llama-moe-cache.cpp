@@ -514,6 +514,18 @@ struct llama_moe_cache::impl {
     std::vector<device> devices;
     std::vector<group> groups;
     std::vector<layer> layers;
+
+    // AMB_MOE_PUBLISH: per layer, room for 8 tokens x n_used ids in mapped pinned host memory, written by a copy node of
+    // the graph and read by the copy callback; -1 marks an entry not written yet
+    bool pub_on = [] { const char * v = getenv("AMB_MOE_PUBLISH"); return v != nullptr && strcmp(v, "1") == 0; }();
+    ggml_backend_buffer_ptr pub_buf;
+    ggml_context_ptr        pub_ctx;
+    int32_t *               pub_host = nullptr;
+    int64_t                 pub_stride = 0;          // ints per layer
+    std::vector<ggml_tensor *> pub_tensor;           // [n_layer]
+    std::unordered_map<const ggml_tensor *, std::pair<int32_t, int64_t>> pub_map; // lookup node -> (layer, ids published)
+    uint64_t pub_waits = 0, pub_fallbacks = 0;
+    double   pub_spin_us = 0.0;
     std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
@@ -1242,6 +1254,37 @@ struct llama_moe_cache::impl {
                 pinned_maps = false;
             }
         }
+        // AMB_MOE_PUBLISH: the mapped host entries of the selected experts, one row of 8 x n_used ids per layer
+        if (pub_on && !no_alloc && devices.size() == 1) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(devices[0].backend));
+            auto mk = reg ? (ggml_backend_buffer_t (*)(ggml_backend_buffer_type_t, size_t, void **))
+                ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_host_mapped_buffer") : nullptr;
+            pub_stride = 8*(int64_t) n_expert_used;
+            const size_t row = GGML_PAD(pub_stride*sizeof(int32_t), 256);
+            void * host = nullptr;
+            ggml_backend_buffer_t b = mk ? mk(devices[0].buft, row*layers.size(), &host) : nullptr;
+            if (b != nullptr) {
+                pub_buf.reset(b);
+                pub_host = (int32_t *) host;
+                pub_stride = (int64_t) (row/sizeof(int32_t));
+                std::fill(pub_host, pub_host + pub_stride*layers.size(), -1);
+                pub_ctx.reset(ggml_init({ layers.size()*ggml_tensor_overhead(), nullptr, true }));
+                pub_tensor.assign(layers.size(), nullptr);
+                char * base = (char *) ggml_backend_buffer_get_base(b);
+                for (size_t il = 0; il < layers.size(); ++il) {
+                    ggml_tensor * t = ggml_new_tensor_1d(pub_ctx.get(), GGML_TYPE_I32, pub_stride);
+                    ggml_format_name(t, "moe_cache.pub.%zu", il);
+                    if (ggml_backend_tensor_alloc(b, t, base + il*row) != GGML_STATUS_SUCCESS) {
+                        GGML_ABORT("AMB_MOE_PUBLISH: placing the entries failed");
+                    }
+                    pub_tensor[il] = t;
+                }
+                LLAMA_LOG_INFO("%s: AMB_MOE_PUBLISH=1: selected experts published to mapped host memory (%zu layers)\n", __func__, layers.size());
+            } else {
+                pub_on = false;
+                LLAMA_LOG_WARN("%s: AMB_MOE_PUBLISH=1: no mapped host buffer on this device, off\n", __func__);
+            }
+        }
         const size_t alignment_host = ggml_backend_buft_get_alignment(buft_host);
 
         for (size_t ig = 0; ig < groups.size(); ++ig) {
@@ -1603,8 +1646,36 @@ struct llama_moe_cache::impl {
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
         ids.resize(ggml_nelements(sel));
-        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
-        ggml_backend_synchronize(backend);
+        const auto pub_it = pub_on ? pub_map.find(lookup) : pub_map.end();
+        if (pub_it != pub_map.end() && pub_it->second.first == il && pub_it->second.second == (int64_t) ids.size()) {
+            // AMB_MOE_PUBLISH: the scheduler did not synchronize; the graph writes the ids to mapped host memory, wait
+            // for every entry (each is written whole, -1 until then), then mark them unwritten for the next use
+            volatile int32_t * p = pub_host + (size_t) il*pub_stride;
+            const int64_t n = (int64_t) ids.size();
+            const int64_t t0 = ggml_time_us();
+            for (int64_t i = 0; i < n; ) {
+                if (p[i] >= 0) {
+                    i++;
+                    continue;
+                }
+                if (ggml_time_us() - t0 > 20000000) {
+                    GGML_ABORT("AMB_MOE_PUBLISH: layer %d: the published experts did not arrive", il);
+                }
+            }
+            for (int64_t i = 0; i < n; ++i) {
+                ids[i] = p[i];
+                p[i]   = -1;
+            }
+            pub_spin_us += (double) (ggml_time_us() - t0);
+            pub_waits++;
+        } else {
+            if (pub_on) {
+                ggml_backend_synchronize(backend); // the scheduler skipped it (publish_owns)
+                pub_fallbacks++;
+            }
+            ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+            ggml_backend_synchronize(backend);
+        }
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -1718,6 +1789,10 @@ struct llama_moe_cache::impl {
     }
 
     void log_stats() const {
+        if (pub_waits + pub_fallbacks > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: AMB_MOE_PUBLISH: %llu published reads (spin %.2f us avg), %llu synchronized reads\n",
+                (unsigned long long) pub_waits, pub_waits ? pub_spin_us/pub_waits : 0.0, (unsigned long long) pub_fallbacks);
+        }
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
             if (n == 0) {
@@ -1822,6 +1897,10 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
     return pimpl->get_experts(w);
 }
 
+bool llama_moe_cache::publish_owns(const ggml_tensor * src) const {
+    return pimpl->pub_on && pimpl->pub_buf && pimpl->layer_of.count(src) > 0;
+}
+
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
@@ -1888,6 +1967,18 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
     ggml_backend_sched_set_tensor_backend(g.sched, slots, be);
     g.cb(slots, "ffn_moe_slots", il);
+    // AMB_MOE_PUBLISH: small batches also copy the selected experts to the layer's mapped host entries (same split as
+    // the selection, before the lookup); every lookup gets a fresh entry in pub_map
+    if (pimpl->pub_buf && (size_t) il < pimpl->pub_tensor.size() && pimpl->pub_tensor[il] != nullptr &&
+            ggml_nelements(ids) <= pimpl->pub_stride && ids->type == GGML_TYPE_I32) {
+        ggml_tensor * pub = ggml_view_1d(ctx0, pimpl->pub_tensor[il], ggml_nelements(ids), 0);
+        ggml_tensor * cpy = ggml_cpy(ctx0, ids, pub);
+        ggml_backend_sched_set_tensor_backend(g.sched, cpy, be);
+        ggml_build_forward_expand(g.gf, cpy);
+        pimpl->pub_map[slots] = { il, ggml_nelements(ids) };
+    } else {
+        pimpl->pub_map.erase(slots);
+    }
 
     pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
 

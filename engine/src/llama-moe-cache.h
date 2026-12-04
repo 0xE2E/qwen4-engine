@@ -66,6 +66,12 @@ public:
     // weight or input scales of w on the cache device: in cache-slot order, or a copy of the per-tensor scale
     ggml_tensor * get_scales(const ggml_tensor * w, llama_moe_cache_scale kind) const;
 
+    // AMB_MOE_PUBLISH=1 (default off): true if src is a slot map and publishing is on. The scheduler then skips its
+    // synchronization before the copy callback: in a graph whose lookup has a published copy of the selected experts
+    // (small batches), the callback waits only for that copy (mapped host memory) and orders all its GPU work on the
+    // stream; otherwise it synchronizes the backend itself first
+    bool publish_owns(const ggml_tensor * src) const;
+
     // ggml_backend_sched copy callback, returns false if src is not a slot map
     bool copy(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph);
 

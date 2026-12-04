@@ -1065,6 +1065,7 @@ struct ggml_backend_cuda_buffer_context {
     void * dev_ptr = nullptr;
     std::string name;
     ggml_cuda_elastic_mem * elastic = nullptr; // AMB_ELASTIC_COMPUTE: set for elastic buffers, dev_ptr is the VA base
+    void * host_mapped = nullptr;             // AMB_MOE_PUBLISH: mapped pinned host memory (dev_ptr is its device address)
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1074,6 +1075,10 @@ struct ggml_backend_cuda_buffer_context {
     ~ggml_backend_cuda_buffer_context() {
         if (elastic != nullptr) {
             ggml_cuda_elastic_mem_free(elastic);
+            return;
+        }
+        if (host_mapped != nullptr) {
+            CUDA_CHECK(cudaFreeHost(host_mapped));
             return;
         }
         CUDA_CHECK(cudaFree(dev_ptr));
@@ -5187,6 +5192,31 @@ bool ggml_backend_cuda_memcpy_batch_async(ggml_backend_t backend, void ** dsts, 
 #endif
 }
 
+// AMB_MOE_PUBLISH: a buffer of the plain CUDA device buffer type whose memory is mapped pinned host memory, so kernels
+// write it over PCIe and the host reads it without a copy; *host gets the host address. nullptr on failure
+static ggml_backend_buffer_t ggml_backend_cuda_host_mapped_buffer(ggml_backend_buffer_type_t of, size_t size, void ** host) {
+    if (of == nullptr || !ggml_backend_buft_is_cuda(of) || size == 0) {
+        return nullptr;
+    }
+    const int device = ((ggml_backend_cuda_buffer_type_context *) of->context)->device;
+    ggml_cuda_set_device(device);
+    void * h = nullptr;
+    if (cudaHostAlloc(&h, size, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    void * d = nullptr;
+    if (cudaHostGetDevicePointer(&d, h, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFreeHost(h);
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, d);
+    ctx->host_mapped = h;
+    *host = h;
+    return ggml_backend_buffer_init(ggml_backend_cuda_buffer_type(device), ggml_backend_cuda_buffer_interface, ctx, size);
+}
+
 bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
     if (!ggml_cuda_register_host_enabled()) {
         return false;
@@ -6178,6 +6208,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_cuda_event_query") == 0) {
         return (void *)ggml_backend_cuda_event_query;
+    }
+    if (strcmp(name, "ggml_backend_cuda_host_mapped_buffer") == 0) {
+        return (void *)ggml_backend_cuda_host_mapped_buffer;
     }
     if (strcmp(name, "ggml_backend_cuda_memcpy_batch_async") == 0) {
         return (void *)ggml_backend_cuda_memcpy_batch_async;
