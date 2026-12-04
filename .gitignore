@@ -1,0 +1,5 @@
+engine/build*/
+engine/bin*/
+bin/
+*.gguf
+__pycache__/

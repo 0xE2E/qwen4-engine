@@ -1,0 +1,184 @@
+{
+  "requested_tag": "latest",
+  "tag": "b12966",
+  "release_tag": "b12966-mix-e49c75f",
+  "published_repo": "unslothai/llama.cpp",
+  "asset": "app-b12966-mix-e49c75f-windows-x64-cuda13-newer.zip",
+  "force_cpu": false,
+  "llama_backend": null,
+  "backend": "cuda",
+  "backend_request": "auto",
+  "asset_sha256": "360ef608982ed9ffbf8ca84e1cc05c3e6c1dff6a8aa692e5b023106a64ac3f22",
+  "runtime_asset": null,
+  "source": "published",
+  "binary_repo": "unslothai/llama.cpp",
+  "binary_release_tag": "b12966-mix-e49c75f",
+  "source_asset": "llama.cpp-source-commit-8c5da94e7138913b96438b2c665236c996aa281c.tar.gz",
+  "source_sha256": "b5c89a21be5ca5674536f13c9a4f80939d2b36b5f9002c0d26a6f13a26911f4d",
+  "source_commit": "8c5da94e7138913b96438b2c665236c996aa281c",
+  "source_commit_short": "8c5da94",
+  "source_repo": "unslothai/llama.cpp",
+  "source_repo_url": "https://github.com/unslothai/llama.cpp",
+  "source_ref_kind": null,
+  "requested_source_ref": "b12966-mix-e49c75f",
+  "resolved_source_ref": "b12966-mix-e49c75f",
+  "ggml_tree": "461cee6c2d0170273c1860bc13dd7994a05280d2",
+  "bundle_profile": "cuda13-newer",
+  "runtime_line": "cuda13",
+  "torch_runtime_preference": "cuda13",
+  "coverage_class": "newer",
+  "gfx_target": null,
+  "mapped_targets": [],
+  "supported_sms": [
+    "86",
+    "89",
+    "90",
+    "100",
+    "103",
+    "120"
+  ],
+  "runtime_sha256": null,
+  "install_fingerprint": "4c87d731a57312f0c79b1e3553684e139fa811f6b113e20f37512b272dad2636",
+  "runtime_files": {
+    "build/bin/Release/llama-server.exe": {
+      "size": 26944,
+      "mtime_ns": 1796353904132630500,
+      "sha256": "5bf6289ee3d5d95940f58bbff6f6643fd176bfa4e98cc58a262277d5be3933b3"
+    },
+    "build/bin/Release/llama-quantize.exe": {
+      "size": 26944,
+      "mtime_ns": 1796353904104311500,
+      "sha256": "40e66a9b3aa53b3bb33a6113da72956ef726f0857905db0b8a90c11c4e81f121"
+    },
+    "build/bin/Release/llama-diffusion-gemma-visual-server.exe": {
+      "size": 75072,
+      "mtime_ns": 1796353904082119400,
+      "sha256": "c780e833724da112f524d3d9900a529504343ebe4c9536c53eaba18ece1d2a43"
+    },
+    "build/bin/Release/llama-bench.exe": {
+      "size": 26944,
+      "mtime_ns": 1796353903960181000
+    },
+    "build/bin/Release/ggml-base.dll": {
+      "size": 771392,
+      "mtime_ns": 1796353902822298800
+    },
+    "build/bin/Release/ggml-cpu-alderlake.dll": {
+      "size": 1307456,
+      "mtime_ns": 1796353902827815500
+    },
+    "build/bin/Release/ggml-cpu-cannonlake.dll": {
+      "size": 1420096,
+      "mtime_ns": 1796353902836439100
+    },
+    "build/bin/Release/ggml-cpu-cascadelake.dll": {
+      "size": 1422144,
+      "mtime_ns": 1796353902841948700
+    },
+    "build/bin/Release/ggml-cpu-haswell.dll": {
+      "size": 1308992,
+      "mtime_ns": 1796353902854055700
+    },
+    "build/bin/Release/ggml-cpu-icelake.dll": {
+      "size": 1422144,
+      "mtime_ns": 1796353902867041000
+    },
+    "build/bin/Release/ggml-cpu-sandybridge.dll": {
+      "size": 1145152,
+      "mtime_ns": 1796353902875217500
+    },
+    "build/bin/Release/ggml-cpu-skylakex.dll": {
+      "size": 1420096,
+      "mtime_ns": 1796353902881811700
+    },
+    "build/bin/Release/ggml-cpu-sse42.dll": {
+      "size": 911680,
+      "mtime_ns": 1796353902885736500
+    },
+    "build/bin/Release/ggml-cpu-x64.dll": {
+      "size": 913216,
+      "mtime_ns": 1796353902889751500
+    },
+    "build/bin/Release/ggml-cuda.dll": {
+      "size": 329676096,
+      "mtime_ns": 1796353903945485500
+    },
+    "build/bin/Release/ggml-rpc.dll": {
+      "size": 231232,
+      "mtime_ns": 1796353903949995600
+    },
+    "build/bin/Release/ggml.dll": {
+      "size": 76096,
+      "mtime_ns": 1796353903951002600
+    },
+    "build/bin/Release/llama-batched-bench-impl.dll": {
+      "size": 146752,
+      "mtime_ns": 1796353903952002500
+    },
+    "build/bin/Release/llama-bench-impl.dll": {
+      "size": 926016,
+      "mtime_ns": 1796353903955509800
+    },
+    "build/bin/Release/llama-cli-impl.dll": {
+      "size": 2060608,
+      "mtime_ns": 1796353903984758600
+    },
+    "build/bin/Release/llama-common.dll": {
+      "size": 10995008,
+      "mtime_ns": 1796353904074462900
+    },
+    "build/bin/Release/llama-completion-impl.dll": {
+      "size": 370496,
+      "mtime_ns": 1796353904077595700
+    },
+    "build/bin/Release/llama-fit-params-impl.dll": {
+      "size": 138560,
+      "mtime_ns": 1796353904085633400
+    },
+    "build/bin/Release/llama-perplexity-impl.dll": {
+      "size": 361792,
+      "mtime_ns": 1796353904100290000
+    },
+    "build/bin/Release/llama-quantize-impl.dll": {
+      "size": 408384,
+      "mtime_ns": 1796353904103305300
+    },
+    "build/bin/Release/llama-server-impl.dll": {
+      "size": 5699392,
+      "mtime_ns": 1796353904131631000
+    },
+    "build/bin/Release/llama.dll": {
+      "size": 3709248,
+      "mtime_ns": 1796353904151871400
+    },
+    "build/bin/Release/mtmd.dll": {
+      "size": 3914048,
+      "mtime_ns": 1796353904167380300
+    }
+  },
+  "host_profile": {
+    "machine": "amd64",
+    "has_usable_nvidia": true,
+    "has_physical_nvidia": true,
+    "driver_cuda_version": [
+      13,
+      5
+    ],
+    "compute_caps": [
+      "120"
+    ],
+    "has_rocm": false,
+    "rocm_runtime": null,
+    "rocm_gfx_target": null,
+    "rocm_gfx_targets": [],
+    "has_intel_gpu": false,
+    "has_amd_gpu_without_rocm": false,
+    "macos_version": null,
+    "cuda_runtime_lines": [
+      "cuda12",
+      "cuda13"
+    ]
+  },
+  "prebuilt_fallback_used": false,
+  "installed_at_utc": "2026-12-04T03:11:44Z"
+}

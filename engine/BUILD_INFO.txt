@@ -1,0 +1,29 @@
+llama.cpp version: b12966-mix-e49c75f
+requested source ref: b12966-mix-e49c75f
+resolved source ref: b12966-mix-e49c75f
+variant: cuda13-newer
+runtime line: cuda13
+coverage class: newer
+bundle rank: 50
+docker image: github-hosted windows-2022, CUDA 13.3 (NVIDIA redist)
+backend: CUDA
+toolkit version: 13.3
+supported sms: 86,89,90,100,103,120
+nvcc validation: available
+min sm: 86
+max sm: 120
+os: windows
+arch: x64
+build_shared_libs: ON
+ggml_backend_dl: ON
+ggml_cpu_all_variants: ON
+ggml_cuda_nccl: OFF
+rpath: 
+llama_openssl: ON
+openssl_linkage: dynamic
+cxx_runtime: dynamic
+source commit: 8c5da94e7138913b96438b2c665236c996aa281c
+source commit short: 8c5da94
+built at (UTC): 2026-12-04T02:13:17Z
+notes: CUDA 13 newer bundle.
+cuda runtime: not bundled; requires cudart64_13.dll, cublas64_13.dll, cublasLt64_13.dll (a CUDA 13.x toolkit, or NVIDIA's CUDA 13 runtime and cuBLAS pip wheels as PyTorch installs them) on PATH or beside the binaries
