@@ -1,0 +1,186 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="727.168906pt" height="225.497562pt" viewBox="0 0 727.168906 225.497562" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:date>2026-12-04T16:33:58.932662</dc:date>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.10.6, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 225.497562 
+L 727.168906 225.497562 
+L 727.168906 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
+  </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 161.968906 184.85975 
+L 430.238137 184.85975 
+L 430.238137 24.08375 
+L 161.968906 24.08375 
+z
+" style="fill: #ffffff"/>
+   </g>
+   <g id="patch_3">
+    <path d="M 161.968906 54.383211 
+L 241.49865 54.383211 
+L 241.49865 31.39175 
+L 161.968906 31.39175 
+z
+" clip-path="url(#pb439b74f2d)" style="fill: #9a9a9a; stroke: #ffffff; stroke-width: 2; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 161.968906 95.43939 
+L 292.297753 95.43939 
+L 292.297753 72.44793 
+L 161.968906 72.44793 
+z
+" clip-path="url(#pb439b74f2d)" style="fill: #9a9a9a; stroke: #ffffff; stroke-width: 2; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 161.968906 136.49557 
+L 307.287652 136.49557 
+L 307.287652 113.50411 
+L 161.968906 113.50411 
+z
+" clip-path="url(#pb439b74f2d)" style="fill: #257de0; stroke: #ffffff; stroke-width: 2; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 161.968906 177.55175 
+L 389.315712 177.55175 
+L 389.315712 154.560289 
+L 161.968906 154.560289 
+z
+" clip-path="url(#pb439b74f2d)" style="fill: #257de0; stroke: #ffffff; stroke-width: 2; stroke-linejoin: miter"/>
+   </g>
+   <g id="matplotlib.axis_1"/>
+   <g id="matplotlib.axis_2">
+    <g id="ytick_1">
+     <g id="line2d_1"/>
+     <g id="text_1">
+      <text style="font-size: 10.5px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: end; fill: #191919" x="158.468906" y="46.829902" transform="rotate(-0 158.468906 46.829902)">Unsloth llama.cpp, default flags</text>
+     </g>
+    </g>
+    <g id="ytick_2">
+     <g id="line2d_2"/>
+     <g id="text_2">
+      <text style="font-size: 10.5px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: end; fill: #191919" x="158.468906" y="87.830301" transform="rotate(-0 158.468906 87.830301)">Unsloth llama.cpp, tuned + MTP</text>
+     </g>
+    </g>
+    <g id="ytick_3">
+     <g id="line2d_3"/>
+     <g id="text_3">
+      <text style="font-size: 10.5px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: end; fill: #191919" x="158.468906" y="128.942262" transform="rotate(-0 158.468906 128.942262)">qwen4-engine, exact (no drafter)</text>
+     </g>
+    </g>
+    <g id="ytick_4">
+     <g id="line2d_4"/>
+     <g id="text_4">
+      <text style="font-size: 10.5px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: end; fill: #191919" x="158.468906" y="169.998442" transform="rotate(-0 158.468906 169.998442)">qwen4-engine, default profile</text>
+     </g>
+    </g>
+   </g>
+   <g id="text_5">
+    <text style="font-weight: 700; font-size: 10.5px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="244.908852" y="45.566621" transform="rotate(-0 244.908852 45.566621)">57.3</text>
+   </g>
+   <g id="text_6">
+    <text style="font-weight: 700; font-size: 10.5px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="295.707955" y="86.622801" transform="rotate(-0 295.707955 86.622801)">93.9</text>
+   </g>
+   <g id="text_7">
+    <text style="font-weight: 700; font-size: 10.5px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="310.697854" y="127.678981" transform="rotate(-0 310.697854 127.678981)">104.7</text>
+   </g>
+   <g id="text_8">
+    <text style="font-weight: 700; font-size: 10.5px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="392.725914" y="168.73516" transform="rotate(-0 392.725914 168.73516)">163.8</text>
+   </g>
+   <g id="text_9">
+    <text style="font-weight: 700; font-size: 12px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="161.968906" y="16.08375" transform="rotate(-0 161.968906 16.08375)">Decode, tok/s</text>
+   </g>
+  </g>
+  <g id="axes_2">
+   <g id="patch_7">
+    <path d="M 451.699675 184.85975 
+L 719.968906 184.85975 
+L 719.968906 24.08375 
+L 451.699675 24.08375 
+z
+" style="fill: #ffffff"/>
+   </g>
+   <g id="patch_8">
+    <path d="M 451.699675 54.383211 
+L 472.473905 54.383211 
+L 472.473905 31.39175 
+L 451.699675 31.39175 
+z
+" clip-path="url(#pb3d17e48b3)" style="fill: #9a9a9a; stroke: #ffffff; stroke-width: 2; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_9">
+    <path d="M 451.699675 95.43939 
+L 531.474589 95.43939 
+L 531.474589 72.44793 
+L 451.699675 72.44793 
+z
+" clip-path="url(#pb3d17e48b3)" style="fill: #9a9a9a; stroke: #ffffff; stroke-width: 2; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_10">
+    <path d="M 451.699675 136.49557 
+L 679.046481 136.49557 
+L 679.046481 113.50411 
+L 451.699675 113.50411 
+z
+" clip-path="url(#pb3d17e48b3)" style="fill: #257de0; stroke: #ffffff; stroke-width: 2; stroke-linejoin: miter"/>
+   </g>
+   <g id="patch_11">
+    <path d="M 451.699675 177.55175 
+L 662.717188 177.55175 
+L 662.717188 154.560289 
+L 451.699675 154.560289 
+z
+" clip-path="url(#pb3d17e48b3)" style="fill: #257de0; stroke: #ffffff; stroke-width: 2; stroke-linejoin: miter"/>
+   </g>
+   <g id="matplotlib.axis_3"/>
+   <g id="matplotlib.axis_4"/>
+   <g id="text_10">
+    <text style="font-weight: 700; font-size: 10.5px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="475.884107" y="45.566621" transform="rotate(-0 475.884107 45.566621)">444</text>
+   </g>
+   <g id="text_11">
+    <text style="font-weight: 700; font-size: 10.5px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="534.884791" y="86.622801" transform="rotate(-0 534.884791 86.622801)">1,705</text>
+   </g>
+   <g id="text_12">
+    <text style="font-weight: 700; font-size: 10.5px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="682.456683" y="127.678981" transform="rotate(-0 682.456683 127.678981)">4,859</text>
+   </g>
+   <g id="text_13">
+    <text style="font-weight: 700; font-size: 10.5px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="666.12739" y="168.73516" transform="rotate(-0 666.12739 168.73516)">4,510</text>
+   </g>
+   <g id="text_14">
+    <text style="font-weight: 700; font-size: 12px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="451.699675" y="16.08375" transform="rotate(-0 451.699675 16.08375)">Prefill, tok/s</text>
+   </g>
+  </g>
+  <g id="text_15">
+   <text style="font-size: 9px; font-family: 'Segoe UI', 'Arial', 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #666666" x="71.968906" y="216.17975" transform="rotate(-0 71.968906 216.17975)">RTX 5080 Laptop (16 GB), Qwen4-35B-A3B UD-Q4_K_XL, ~42k-token prompts in a 128k window, mean of 5 replayed agent sessions</text>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="pb439b74f2d">
+   <rect x="161.968906" y="24.08375" width="268.269231" height="160.776"/>
+  </clipPath>
+  <clipPath id="pb3d17e48b3">
+   <rect x="451.699675" y="24.08375" width="268.269231" height="160.776"/>
+  </clipPath>
+ </defs>
+</svg>
