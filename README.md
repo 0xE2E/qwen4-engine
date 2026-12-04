@@ -113,22 +113,10 @@ A decode step is bound by bytes, not math: about 1.7 GB of dense weights is read
 expert that is not in VRAM has to cross PCIe, roughly 17x slower per byte. The engine is a sequence of measured changes
 to where bytes live and when they move.
 
-```mermaid
-flowchart LR
-    subgraph HOST["System RAM, pinned"]
-        E["All routed experts<br/>10,496 · 20.9 GB"]
-        N["Per-layer n-gram table"]
-    end
-    subgraph GPU["GPU, 16 GB VRAM"]
-        D["Dense weights<br/>read every token"]
-        C["Expert cache<br/>hot experts"]
-        KV["KV + indexer cache<br/>idle spans lent to the expert cache"]
-        CB["Compute buffer<br/>lent to the expert cache while decoding"]
-    end
-    E -- "misses, zero-copy kernel<br/>over PCIe" --> C
-    KV -. "elastic spans" .-> C
-    CB -. "elastic spans" .-> C
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/memory-dark.svg">
+  <img alt="Where the bytes live: all routed experts (20.9 GB) and the n-gram table in pinned system RAM; only cache misses cross PCIe through a zero-copy kernel at about 49 GB/s into the expert cache in VRAM, which also receives idle KV spans and the compute buffer on loan while decoding; the dense weights (about 1.7 GB) are read from VRAM every token" src="assets/memory-light.svg" width="900">
+</picture>
 
 ### Memory: make the expert cache as large as possible
 
