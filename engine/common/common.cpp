@@ -1255,6 +1255,13 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     auto cparams_dft = common_context_params_to_llama(params_dft);
     if (spec_mtp) {
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        if (!has_draft) {
+            const char * v = getenv("AMB_MTP_UBATCH"); // see common_speculative (speculative.cpp): the same cap
+            const int n = v != nullptr ? atoi(v) : 0;
+            if (n > 0 && (uint32_t) n < cparams_dft.n_ubatch) {
+                cparams_dft.n_ubatch = (uint32_t) n;
+            }
+        }
     }
     cparams_dft.n_rs_seq = 0;
 

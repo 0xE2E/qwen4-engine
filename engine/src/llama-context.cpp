@@ -15,6 +15,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -628,8 +629,32 @@ llama_context::llama_context(
         }
 
         if (cparams.moe_cache_size > 0) {
-            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            // AMB_ELASTIC_COMPUTE: elastic banks for the qwen4exp target context (the MTP draft has no MoE cache);
+            // the address space for lent spans only in the real context, the own slots do not depend on it
+            const char * el_env = getenv("AMB_ELASTIC_COMPUTE");
+            const bool   el     = el_env != nullptr && strcmp(el_env, "1") == 0 && model.arch == LLM_ARCH_QWEN4EXP &&
+                cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP && cparams.ctx_other == nullptr;
+            size_t el_va = 0;
+            if (el && !model.no_alloc()) {
+                const char * v = getenv("AMB_ELASTIC_COMPUTE_VA_MIB");
+                el_va = (size_t) std::clamp<long long>(v != nullptr && *v != '\0' ? atoll(v) : 3072, 64, 1 << 16)*1024*1024;
+            }
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share,
+                el, el_va);
+        } else if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.ctx_other != nullptr && !model.no_alloc() &&
+                   llama_get_model(params.ctx_other) == &model) {
+            const char * v = getenv("AMB_MTP_SHARED_CACHE");
+            if (v != nullptr && strcmp(v, "1") == 0 && params.ctx_other->moe_cache_p() != nullptr) {
+                moe_cache_shared = params.ctx_other->moe_cache_p();
+                LLAMA_LOG_INFO("%s: AMB_MTP_SHARED_CACHE=1: the MTP draft context reads its experts through the target's MoE cache\n", __func__);
+            }
         }
+
+        // AMB_PF_OVERLAP: the device slots (also with no_alloc, so that --fit measures them)
+        pf_overlap_init();
+
+        // AMB_ELASTIC_COMPUTE: before sched_reserve, which creates the scheduler on the elastic buffer type
+        el_cmp_init();
 
         sched_reserve();
 
@@ -654,6 +679,12 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+
+    // AMB_ELASTIC_COMPUTE: the compute buffer whole again before the scheduler and the MoE cache go
+    if (el_cmp) {
+        el_cmp_take("take (teardown)");
+        el_cmp_log("final");
+    }
 
     sched_slots_free();
 
@@ -793,11 +824,27 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
+    // AMB_ELASTIC_COMPUTE: the spans lent from the old scheduler's compute buffer come back before it is freed; the new
+    // one gets the elastic buffer type (same layout and backend support as the plain CUDA type; backend_buft keeps the
+    // plain type for the MoE cache, the overlap ring and the memory breakdowns)
+    std::vector<ggml_backend_buffer_type_t> sched_bufts = backend_buft;
+    if (el_cmp && !el_cmp->off) {
+        if (sched) {
+            el_cmp_take("take (scheduler recreated)");
+        }
+        sched_bufts[el_cmp->idx] = el_cmp->buft;
+    }
+
     sched.reset(ggml_backend_sched_new(
-            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+            backend_ptrs.data(), sched_bufts.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_copy_nosync_callback(sched.get(), sched_copy_nosync, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+    if (el_cmp && !el_cmp->off) {
+        ggml_backend_sched_set_alloc_callback(sched.get(), el_cmp_alloc_cb, this);
+        ggml_backend_sched_set_buffer_free_callback(sched.get(), el_cmp_buffer_free_cb, this);
+    }
 
     sched_params_cur = params;
 }
@@ -830,6 +877,7 @@ void llama_context::sched_select(int kind) {
                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
         ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_copy_nosync_callback(sched.get(), sched_copy_nosync, this);
         ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
         for (auto & res : gf_res_prev) {
@@ -1008,6 +1056,9 @@ void llama_context::sched_reserve() {
                     backend_buf_exp_size[i] / 1024.0 / 1024.0);
         }
     }
+
+    // AMB_ELASTIC_COMPUTE: the keep region, measured with the same worst-case memory state as the reservation
+    el_cmp_measure_keep(mctx.get());
 
     {
         const bool diff = n_nodes_pp != n_nodes_tg || n_splits_pp != n_splits_tg ||
@@ -1976,7 +2027,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        // AMB_ELASTIC_COMPUTE: the size class of this allocation, for el_cmp_alloc_cb
+        if (el_cmp) {
+            el_cmp->ntok = ubatch.n_tokens;
+        }
+        const bool allocated = ggml_backend_sched_alloc_graph(sched.get(), gf);
+        if (el_cmp) {
+            el_cmp->ntok = 0;
+        }
+        if (!allocated) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
@@ -1995,7 +2054,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    pf_overlap_n_tokens = ubatch.n_tokens; // AMB_PF_OVERLAP: only large ubatches, see pf_overlap_graph_begin
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    pf_overlap_n_tokens = 0;
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2506,6 +2567,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    }
+
+    // AMB_ELASTIC_COMPUTE: a batch of small ubatches only (decode, draft verify, short prompt): lend the top of the
+    // compute buffer (after the memory update above, whose graphs may need it)
+    if (el_cmp) {
+        if (n_tokens_all <= (uint32_t) el_cmp->small_max) {
+            el_cmp_give();
+        }
+        if (el_cmp->stats_every > 0 && ++el_cmp->n_batches % (uint64_t) el_cmp->stats_every == 0) {
+            el_cmp_log("periodic");
+        }
     }
 
     do {
@@ -3086,7 +3158,7 @@ uint32_t llama_context::graph_max_nodes() const {
 
     // the MoE cache adds a lookup to each MoE layer, and a second expert path with a CPU share (up to ~16 tensors per layer),
     // which the per-tensor estimates above do not cover for models with few tensors per layer
-    if (cparams.moe_cache_size > 0) {
+    if (cparams.moe_cache_size > 0 || moe_cache_shared != nullptr) {
         res += 32u*model.hparams.n_layer_all;
     }
 
@@ -3215,7 +3287,7 @@ ggml_cgraph * llama_context::graph_reserve(
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
-        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get());
+        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache_p());
         hadamard_verified = true;
     }
 
@@ -3245,6 +3317,12 @@ ggml_cgraph * llama_context::graph_reserve(
         return nullptr;
     }
 
+    // AMB_ELASTIC_COMPUTE: a reserve only plans (a growth of the buffer takes the lent spans back first, see
+    // el_cmp_buffer_free_cb); while lent, the next graph must not reuse this (possibly large) plan: it plans anew
+    if (!split_only && el_cmp && moe_cache && moe_cache->elastic_lent() > 0) {
+        ggml_backend_sched_invalidate_alloc(sched.get());
+    }
+
     return gf;
 }
 
@@ -3264,7 +3342,7 @@ llm_graph_params llama_context::graph_params(
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
-        /*.moe_cache   =*/ moe_cache.get(),
+        /*.moe_cache   =*/ moe_cache_p(),
         /*.layer_inp_dev =*/ layer_inp_dev,
         /*.layer_inp_src =*/ supports_embd_row() ? cparams.ctx_other->get_layer_inp_dev() : nullptr,
         /*.h_nextn_dev   =*/ cparams.embeddings_nextn_dev ? h_nextn_dev : nullptr,
@@ -3296,6 +3374,39 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
             lctx->n_reallocs_same, lctx->n_reallocs_diff);
 }
 
+// AMB switches (ported from the AMB engine; every one is off unless its variable is exactly "1", read once):
+// AMB_MOE_BIGBATCH_BYPASS=1: large-batch expert copies ignore the MoE cache and upload from host memory (Q-Next C1)
+// AMB_MOE_BIGBATCH_FULL=1:   a large-batch expert tensor with >= 90% of its experts selected is uploaded whole
+// AMB_MOE_BATCH_COPY_BIG=1:  the host uploads of a large-batch expert tensor go out in one batched copy call
+// AMB_MOE_STATS=N (N > 0):   one line of large-batch copy statistics per graph compute (see also llama-moe-cache.cpp)
+static bool amb_env_is_1(const char * name) {
+    const char * v = getenv(name);
+    return v != nullptr && strcmp(v, "1") == 0;
+}
+
+static bool amb_moe_bigbatch_bypass() {
+    static const bool res = amb_env_is_1("AMB_MOE_BIGBATCH_BYPASS");
+    return res;
+}
+
+static bool amb_moe_bigbatch_full() {
+    static const bool res = amb_env_is_1("AMB_MOE_BIGBATCH_FULL");
+    return res;
+}
+
+static bool amb_moe_batch_copy_big() {
+    static const bool res = amb_env_is_1("AMB_MOE_BATCH_COPY_BIG");
+    return res;
+}
+
+static bool amb_moe_stats() {
+    static const bool res = [] {
+        const char * v = getenv("AMB_MOE_STATS");
+        return v != nullptr && atoi(v) > 0;
+    }();
+    return res;
+}
+
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
@@ -3320,14 +3431,36 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
-    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    // AMB_PF_OVERLAP: list the expert copies of a large batch, redirect them to the slots, start the first uploads
+    pf_overlap_graph_begin(gf);
+
+    ggml_status status;
+    try {
+        status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    } catch (...) {
+        pf_overlap_graph_end();
+        throw;
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }
 
+    // AMB_PF_OVERLAP: the copy callbacks have run, log and end the graph state
+    pf_overlap_graph_end();
+
     // stop polling while the other backends wrap up
     if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
         pause_fn(tp);
+    }
+
+    // AMB_MOE_STATS: the copy callback has run for all splits when graph_compute_async returns (copies may be in flight)
+    if (amb_moe_stats() && copy_experts.n_tensors > 0) {
+        const auto & st = copy_experts;
+        LLAMA_LOG_INFO("%s: amb_moe_stats: large batch: %" PRId64 " expert tensors (%" PRId64 " whole), "
+                "from cache = %" PRId64 " experts / %.2f MiB, from host = %" PRId64 " experts / %.2f MiB, bypass = %d, full = %d, batch_big = %d\n",
+                __func__, st.n_tensors, st.n_full_tensor,
+                st.n_from_cache, st.bytes_from_cache/1024.0/1024.0, st.n_from_host, st.bytes_from_host/1024.0/1024.0,
+                (int) amb_moe_bigbatch_bypass(), (int) amb_moe_bigbatch_full(), (int) amb_moe_batch_copy_big());
     }
 
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
@@ -3335,12 +3468,780 @@ ggml_status llama_context::graph_compute(
     return status;
 }
 
+//
+// AMB_PF_OVERLAP=1 (default off; ported from the AMB engine C9, permanent ring only): overlap the large-batch expert
+// uploads with compute
+//
+// Applies only to graphs of ubatches of more than 32 tokens (the MoE cache slot maps serve up to 32) that copy host
+// expert tensors to the GPU through sched_copy_experts. Smaller ubatches and all other graphs are unchanged.
+//
+// - Destinations: a ring of n_slots device slots (AMB_PF_OVERLAP_SLOTS, default 3, 2..8), each as large as the largest
+//   device allocation of a host expert tensor; one buffer of n_slots*slot_size allocated with the context and reported in
+//   memory_breakdown, so --fit and the MoE cache auto size account for it. The scheduler's copies of the expert tensors
+//   (in the compute buffer) are left allocated but unused: before the graph runs, the k-th expert copy of the graph (in
+//   node order) gets the data pointer of slot k % n_slots. The mapping only depends on the graph.
+// - Uploads: whole tensors (all experts, no ids readback, no sync), from pinned host memory, on a second backend
+//   instance of the same device (its own stream), issued from the main thread. Upload k waits for consumed[slot]
+//   (recorded on the compute stream once the previous occupant of the slot has been consumed), then records ready[slot];
+//   tensor k is consumed by the compute stream after it waits for ready[slot]. The first n_slots uploads are issued
+//   before the graph starts, upload k + n_slots - 1 when the copy callback of tensor k runs.
+// - The bytes after the tensor up to its device allocation size (MMQ padding) are zeroed with each upload.
+// - Anything unexpected (callback order, source mismatch) switches the rest of the graph to serial uploads into the same
+//   slots on the compute stream (counted as fallbacks), the pointers stay as assigned.
+// - AMB_PF_NOSYNC=1 (with AMB_PF_OVERLAP=1): the scheduler skips its full synchronization before the copy callback of a
+//   tensor in the ring (the ring orders its work with the events above), so the host does not wait for earlier splits.
+//
+static constexpr int64_t AMB_PF_MIN_TOKENS = 32; // = llama_moe_cache max_batch (llama-moe-cache.cpp)
+
+struct llama_context::pf_overlap_state {
+    struct entry {
+        ggml_tensor       * dst;    // the scheduler copy, its data is redirected to slot k % n_slots
+        const ggml_tensor * src;    // the expert tensor in host memory
+        int32_t             il;     // its layer
+        size_t              nbytes; // ggml_nbytes(src)
+        size_t              tail;   // zeroed bytes after nbytes, up to the device allocation size of dst
+    };
+
+    int32_t n_slots   = 0;
+    size_t  slot_size = 0;
+    size_t  max_tail  = 0;
+    bool    nosync    = false; // AMB_PF_NOSYNC
+
+    ggml_backend_t             backend = nullptr; // the compute backend of the device, not owned
+    ggml_backend_buffer_type_t buft    = nullptr;
+    ggml_context_ptr           ctx;
+    ggml_backend_buffer_ptr    buf;               // the slots (a dummy buffer with no_alloc)
+    std::vector<ggml_tensor *> slots;
+    ggml_backend_buffer_ptr    buf_zeros;         // host zeros for the tails
+    const void *               zeros = nullptr;
+
+    ggml_backend_t                    upload = nullptr; // second backend instance (own stream), owned
+    std::vector<ggml_backend_event_t> ev_ready;         // per slot, recorded on the upload stream
+    std::vector<ggml_backend_event_t> ev_consumed;      // per slot, recorded on the compute stream
+    ggml_backend_event_t              ev_done = nullptr; // AMB_PF_RING_BORROW: all uploads of the graph, waited on by the compute stream
+    bool (*event_query)(ggml_backend_event_t) = nullptr;
+
+    // AMB_PF_RING_BORROW: the slots are byte ranges of the MoE cache banks, lent for each large-batch graph
+    llama_moe_cache * borrow_cache = nullptr;
+    size_t st_ring_evicted = 0;
+
+    // host expert tensors by name, with their layer
+    std::unordered_map<std::string, std::pair<const ggml_tensor *, int32_t>> host_experts;
+
+    bool ok = false; // usable for compute (not with no_alloc)
+
+    // state of the current graph
+    bool    active = false;
+    bool    broken = false;
+    int32_t next   = 0; // the next entry expected by the copy callback
+    int32_t issued = 0; // entries [0, issued) have been uploaded (or are in flight)
+    const ggml_cgraph * last_graph = nullptr; // split graph of the previous entry: one entry per split is required
+    std::vector<entry> list;
+    std::unordered_map<const ggml_tensor *, int32_t> index_of;
+    std::unordered_map<const ggml_tensor *, int32_t> src_count; // AMB_PF_NOSYNC: listed sources
+
+    // statistics of the current graph
+    uint32_t n_tokens         = 0;
+    size_t   st_bytes_ahead   = 0;
+    int64_t  st_tensors_ahead = 0;
+    int32_t  st_layers_ahead  = 0;
+    int32_t  st_last_il       = -1;
+    int64_t  st_waits         = 0;
+    double   st_wait_ms       = 0.0;
+    int64_t  st_serial        = 0; // fallback: tensors uploaded serially on the compute stream
+    int64_t  st_unlisted      = 0; // fallback: expert copies not in the list, old path
+    int64_t  st_nosync        = 0; // scheduler synchronizations skipped (AMB_PF_NOSYNC)
+    bool     nosync_pending   = false; // sched_copy_nosync said yes for the copy callback that comes next
+
+    ~pf_overlap_state() {
+        if (upload != nullptr) {
+            ggml_backend_synchronize(upload);
+        }
+        for (auto * ev : ev_ready) {
+            if (ev != nullptr) {
+                ggml_backend_event_free(ev);
+            }
+        }
+        for (auto * ev : ev_consumed) {
+            if (ev != nullptr) {
+                ggml_backend_event_free(ev);
+            }
+        }
+        if (ev_done != nullptr) {
+            ggml_backend_event_free(ev_done);
+        }
+        if (upload != nullptr) {
+            ggml_backend_free(upload);
+        }
+    }
+
+    void reset_graph() {
+        active = false;
+        broken = false;
+        next   = 0;
+        issued = 0;
+        last_graph = nullptr;
+        list.clear();
+        index_of.clear();
+        src_count.clear();
+        n_tokens         = 0;
+        st_bytes_ahead   = 0;
+        st_tensors_ahead = 0;
+        st_layers_ahead  = 0;
+        st_last_il       = -1;
+        st_waits         = 0;
+        st_wait_ms       = 0.0;
+        st_serial        = 0;
+        st_unlisted      = 0;
+        st_nosync        = 0;
+        nosync_pending   = false;
+        st_ring_evicted  = 0;
+    }
+
+    // upload entry j ahead on the upload stream, into slot j % n_slots
+    void upload_ahead(int32_t j) {
+        const entry & e = list[j];
+        const int32_t s = j % n_slots;
+        ggml_backend_event_wait(upload, ev_consumed[s]);
+        ggml_backend_tensor_set_async(upload, slots[s], e.src->data, 0, e.nbytes);
+        if (e.tail > 0) {
+            ggml_backend_tensor_set_async(upload, slots[s], zeros, e.nbytes, e.tail);
+        }
+        ggml_backend_event_record(ev_ready[s], upload);
+
+        st_bytes_ahead += e.nbytes;
+        st_tensors_ahead++;
+        if (e.il != st_last_il) {
+            st_layers_ahead++;
+            st_last_il = e.il;
+        }
+    }
+
+    // the copy callback for entry i: order the compute stream after its upload
+    // ev_consumed of entry i-1 is recorded when entry i is reached, which is only after the kernels reading entry i-1 if
+    // the two are in different splits; two entries in one split switch the graph to the serial fallback
+    void copy(ggml_backend_t compute, int32_t i, const ggml_tensor * src, const ggml_cgraph * graph, bool timed) {
+        const entry & e = list[i];
+
+        const bool same_src = src == e.src || (src->data == e.src->data && src->type == e.src->type);
+        const bool same_split = i > 0 && graph == last_graph;
+        last_graph = graph;
+        if (broken || i != next || compute != backend || !same_src || same_split) {
+            // fallback: serial upload of the remaining tensors on the compute stream, into the slot already assigned
+            if (!broken) {
+                broken = true;
+                ggml_backend_synchronize(upload);
+                ggml_backend_synchronize(compute);
+            }
+            // one split holds at most one listed entry (a host weight starts a new split), so no slot is reused within a split
+            GGML_ASSERT(ggml_nbytes(src) == e.nbytes);
+            const int32_t s = i % n_slots;
+            ggml_backend_tensor_set_async(compute, slots[s], src->data, 0, e.nbytes);
+            if (e.tail > 0) {
+                ggml_backend_tensor_set_async(compute, slots[s], zeros, e.nbytes, e.tail);
+            }
+            st_serial++;
+            return;
+        }
+
+        // the previous entry has been consumed by the kernels enqueued so far
+        if (i > 0) {
+            ggml_backend_event_record(ev_consumed[(i - 1) % n_slots], compute);
+        }
+        while (issued < (int32_t) list.size() && issued <= i + n_slots - 1) {
+            upload_ahead(issued++);
+        }
+        GGML_ASSERT(issued > i);
+
+        const int32_t s = i % n_slots;
+        if (!nosync && event_query != nullptr && !event_query(ev_ready[s])) {
+            st_waits++;
+            if (timed) {
+                // AMB_MOE_STATS: the scheduler synchronized the compute stream before this callback, so blocking the
+                // host here measures how long the compute stream would wait (plus the host wake-up)
+                const auto t0 = std::chrono::steady_clock::now();
+                ggml_backend_event_synchronize(ev_ready[s]);
+                st_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            }
+        }
+        ggml_backend_event_wait(compute, ev_ready[s]);
+        next = i + 1;
+    }
+};
+
+void llama_context::pf_overlap_deleter::operator()(pf_overlap_state * p) const {
+    delete p;
+}
+
+void llama_context::pf_overlap_init() {
+    if (!amb_env_is_1("AMB_PF_OVERLAP")) {
+        return;
+    }
+    const char * func = __func__;
+    const bool no_alloc = model.no_alloc();
+
+    // a draft context (MTP head, or any context reading another one) gets no ring: its large-batch expert copies keep the
+    // scheduler's on-demand path (one layer of compute to overlap with, and slots the target would pay for)
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || cparams.ctx_other != nullptr) {
+        LLAMA_LOG_INFO("%s: AMB_PF_OVERLAP=1 [draft context]: off for the draft context\n", func);
+        return;
+    }
+    if (cparams.pipeline_parallel) {
+        LLAMA_LOG_WARN("%s: AMB_PF_OVERLAP=1: not supported with pipeline parallelism, off\n", func);
+        return;
+    }
+
+    // the single GPU backend
+    int32_t i_gpu = -1;
+    int32_t n_gpu = 0;
+    for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+        const auto t = ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i]));
+        if (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            i_gpu = (int32_t) i;
+            n_gpu++;
+        }
+    }
+    if (n_gpu != 1) {
+        LLAMA_LOG_WARN("%s: AMB_PF_OVERLAP=1: needs exactly one GPU backend (found %d), off\n", func, n_gpu);
+        return;
+    }
+
+    std::unique_ptr<pf_overlap_state, pf_overlap_deleter> po(new pf_overlap_state());
+    po->backend = backend_ptrs[i_gpu];
+    po->buft    = backend_buft[i_gpu];
+    po->nosync  = amb_env_is_1("AMB_PF_NOSYNC");
+    ggml_backend_dev_t dev = ggml_backend_get_device(po->backend);
+
+    // the expert tensors in host memory (same test as the scheduler's copy callback)
+    for (size_t il = 0; il < model.layers.size(); ++il) {
+        const llama_layer & l = model.layers[il];
+        for (ggml_tensor * t : { l.ffn_gate_up_exps, l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps }) {
+            if (t == nullptr || t->buffer == nullptr ||
+                ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || !ggml_backend_buffer_is_host(t->buffer)) {
+                continue;
+            }
+            po->host_experts[t->name] = { t, (int32_t) il };
+            const size_t size = ggml_backend_buft_get_alloc_size(po->buft, t);
+            po->slot_size = std::max(po->slot_size, size);
+            po->max_tail  = std::max(po->max_tail, size > ggml_nbytes(t) ? size - ggml_nbytes(t) : (size_t) 0);
+        }
+    }
+    if (po->host_experts.empty()) {
+        LLAMA_LOG_INFO("%s: AMB_PF_OVERLAP=1: no expert tensors in host memory, off\n", func);
+        return;
+    }
+
+    po->n_slots = 3;
+    if (const char * v = getenv("AMB_PF_OVERLAP_SLOTS"); v != nullptr && *v != '\0') {
+        po->n_slots = std::clamp(atoi(v), 2, 8);
+    }
+    po->slot_size = GGML_PAD(po->slot_size, ggml_backend_buft_get_alignment(po->buft));
+
+    // AMB_PF_RING_BORROW=1: no memory of its own, the --fit passes charge nothing (the MoE cache keeps its size)
+    const bool borrow = amb_env_is_1("AMB_PF_RING_BORROW");
+    if (borrow && no_alloc) {
+        LLAMA_LOG_INFO("%s: AMB_PF_OVERLAP=1: AMB_PF_RING_BORROW=1: ring borrowed from the MoE cache, 0 MiB charged (measure only)\n", func);
+        return;
+    }
+    if (borrow && !moe_cache) {
+        LLAMA_LOG_WARN("%s: AMB_PF_OVERLAP=1: AMB_PF_RING_BORROW=1 but no MoE cache, overlap off\n", func);
+        return;
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ (size_t) po->n_slots*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    po->ctx.reset(ggml_init(params));
+    if (!po->ctx) {
+        LLAMA_LOG_WARN("%s: AMB_PF_OVERLAP=1: failed to create the slot context, off\n", func);
+        return;
+    }
+    for (int32_t s = 0; s < po->n_slots; ++s) {
+        ggml_tensor * t = ggml_new_tensor_1d(po->ctx.get(), GGML_TYPE_I8, (int64_t) po->slot_size);
+        ggml_format_name(t, "amb_pf_overlap.slot%d", s);
+        po->slots.push_back(t);
+    }
+
+    size_t pool_size = 0;
+    if (borrow) {
+        std::vector<void *> ptrs;
+        ggml_backend_buffer_t cbuf = nullptr;
+        const int32_t n_fit = moe_cache->ring_plan(po->slot_size, po->n_slots, ptrs, cbuf);
+        // the banks' buffer: of po->buft, or (AMB_ELASTIC_COMPUTE) of its elastic type on the same device
+        if (n_fit < 2 || cbuf == nullptr || ggml_backend_buft_get_device(ggml_backend_buffer_get_type(cbuf)) != ggml_backend_buft_get_device(po->buft)) {
+            LLAMA_LOG_WARN("%s: AMB_PF_OVERLAP=1: AMB_PF_RING_BORROW=1: only %d ring slots of %.2f MiB fit in the MoE cache banks, "
+                "overlap off\n", func, n_fit, po->slot_size/1024.0/1024.0);
+            return;
+        }
+        for (int32_t s = 0; s < n_fit; ++s) {
+            if (ggml_backend_tensor_alloc(cbuf, po->slots[s], ptrs[s]) != GGML_STATUS_SUCCESS) {
+                LLAMA_LOG_WARN("%s: AMB_PF_OVERLAP=1: AMB_PF_RING_BORROW=1: failed to place ring slot %d, overlap off\n", func, s);
+                return;
+            }
+        }
+        po->slots.resize(n_fit);
+        po->n_slots      = n_fit;
+        po->borrow_cache = moe_cache.get();
+    } else {
+        try {
+            po->buf = llama_memory_bufs::alloc_buf(po->ctx.get(), po->buft, no_alloc, "AMB_PF_OVERLAP slots");
+        } catch (const std::exception & err) {
+            LLAMA_LOG_WARN("%s: AMB_PF_OVERLAP=1: %s, off\n", func, err.what());
+            return;
+        }
+        pool_size = no_alloc ? ggml_backend_alloc_ctx_tensors_from_buft_size(po->ctx.get(), po->buft) : ggml_backend_buffer_get_size(po->buf.get());
+
+        if (no_alloc) {
+            // only measured (--fit), never computed
+            LLAMA_LOG_INFO("%s: AMB_PF_OVERLAP=1: %d slots x %.2f MiB, %.2f MiB device memory charged (measure only)\n",
+                func, po->n_slots, po->slot_size/1024.0/1024.0, pool_size/1024.0/1024.0);
+            pf_overlap = std::move(po);
+            return;
+        }
+        ggml_backend_buffer_clear(po->buf.get(), 0);
+    }
+
+    if (po->max_tail > 0) {
+        ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+        po->buf_zeros.reset(ggml_backend_buft_alloc_buffer(host_buft ? host_buft : ggml_backend_cpu_buffer_type(), po->max_tail));
+        if (!po->buf_zeros) {
+            LLAMA_LOG_WARN("%s: AMB_PF_OVERLAP=1: failed to allocate the host zeros, off\n", func);
+            return;
+        }
+        ggml_backend_buffer_clear(po->buf_zeros.get(), 0);
+        po->zeros = ggml_backend_buffer_get_base(po->buf_zeros.get());
+    }
+
+    po->upload = ggml_backend_dev_init(dev, nullptr);
+    bool ok = po->upload != nullptr;
+    for (int32_t s = 0; s < po->n_slots && ok; ++s) {
+        po->ev_ready.push_back(ggml_backend_event_new(dev));
+        po->ev_consumed.push_back(ggml_backend_event_new(dev));
+        ok = po->ev_ready.back() != nullptr && po->ev_consumed.back() != nullptr;
+    }
+    if (ok && po->borrow_cache != nullptr) {
+        po->ev_done = ggml_backend_event_new(dev);
+        ok = po->ev_done != nullptr;
+    }
+    if (!ok) {
+        LLAMA_LOG_WARN("%s: AMB_PF_OVERLAP=1: no second backend or events for the device, off\n", func);
+        return; // po frees what was created
+    }
+    if (ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev)) {
+        po->event_query = (bool (*)(ggml_backend_event_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_event_query");
+    }
+    po->ok = true;
+
+    std::vector<int32_t> layers;
+    for (const auto & [name, te] : po->host_experts) {
+        if (std::find(layers.begin(), layers.end(), te.second) == layers.end()) {
+            layers.push_back(te.second);
+        }
+    }
+    LLAMA_LOG_INFO("%s: AMB_PF_OVERLAP=1: whole-tensor expert uploads ahead of compute for ubatches > %lld tokens: %zu host expert "
+        "tensors in %zu layers, %d slots x %.2f MiB = %.2f MiB %s, zeroed tail <= %zu B, wait counting %s, AMB_PF_NOSYNC = %d\n", func,
+        (long long) AMB_PF_MIN_TOKENS, po->host_experts.size(), layers.size(), po->n_slots, po->slot_size/1024.0/1024.0,
+        pool_size/1024.0/1024.0, po->borrow_cache ? "own memory (AMB_PF_RING_BORROW: in the MoE cache banks)" : ggml_backend_buft_name(po->buft),
+        po->max_tail, po->event_query ? "on" : "unavailable", (int) po->nosync);
+
+    pf_overlap = std::move(po);
+}
+
+std::map<ggml_backend_buffer_type_t, size_t> llama_context::pf_overlap_memory_breakdown() const {
+    std::map<ggml_backend_buffer_type_t, size_t> ret;
+    if (pf_overlap && pf_overlap->buf) {
+        ret[pf_overlap->buft] += model.no_alloc() ?
+            ggml_backend_alloc_ctx_tensors_from_buft_size(pf_overlap->ctx.get(), pf_overlap->buft) :
+            ggml_backend_buffer_get_size(pf_overlap->buf.get());
+    }
+    return ret;
+}
+
+void llama_context::pf_overlap_graph_begin(ggml_cgraph * gf) {
+    pf_overlap_state * po = pf_overlap.get();
+    if (po == nullptr || !po->ok) {
+        return;
+    }
+    po->reset_graph();
+    if ((int64_t) pf_overlap_n_tokens <= AMB_PF_MIN_TOKENS) {
+        return;
+    }
+    po->n_tokens = pf_overlap_n_tokens;
+
+    const ggml_backend_buffer_type_t sched_buft = ggml_backend_sched_get_buffer_type(sched.get(), po->backend);
+
+    // the scheduler copies of host expert tensors, in node order: their names are "<backend>#<source name>#<copy>"
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        // only computed nodes get their inputs copied (an unselected branch would break the callback order)
+        if (node->op != GGML_OP_MUL_MAT_ID || !(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            continue;
+        }
+        ggml_tensor * dst = node->src[0];
+        if (dst == nullptr || dst->view_src != nullptr || dst->buffer == nullptr || po->index_of.count(dst) > 0) {
+            continue;
+        }
+        const char * a = strchr(dst->name, '#');
+        const char * b = strrchr(dst->name, '#');
+        if (a == nullptr || b == a) {
+            continue;
+        }
+        const auto it = po->host_experts.find(std::string(a + 1, b));
+        if (it == po->host_experts.end()) {
+            continue;
+        }
+        const ggml_tensor * src = it->second.first;
+        const ggml_backend_buffer_type_t dst_buft = ggml_backend_buffer_get_type(dst->buffer);
+        bool same = dst->type == src->type && (dst_buft == po->buft || dst_buft == sched_buft);
+        for (int d = 0; d < GGML_MAX_DIMS && same; ++d) {
+            same = dst->ne[d] == src->ne[d] && dst->nb[d] == src->nb[d];
+        }
+        const size_t alloc = same ? ggml_backend_buft_get_alloc_size(po->buft, dst) : 0;
+        if (!same || alloc > po->slot_size || alloc < ggml_nbytes(src) || alloc - ggml_nbytes(src) > po->max_tail) {
+            continue; // stays on the old path (its copy is not redirected)
+        }
+        po->index_of[dst] = (int32_t) po->list.size();
+        po->src_count[src]++;
+        po->list.push_back({ dst, src, it->second.second, ggml_nbytes(src), alloc - ggml_nbytes(src) });
+    }
+    if (po->list.empty()) {
+        return;
+    }
+
+    // AMB_PF_RING_BORROW: empty the cache slots under the ring (host bookkeeping); the uploads into them wait for
+    // ev_consumed recorded below, after all earlier work, which includes every kernel and fill that touched these slots
+    if (po->borrow_cache != nullptr) {
+        po->st_ring_evicted = po->borrow_cache->ring_borrow();
+    }
+
+    // redirect the copies to their slots: always the same slot for the same entry of the same graph. The scheduler copies
+    // are rebuilt by every split_graph and a reused graph is redirected again with the same mapping; ggml-cuda's graph
+    // cache compares node src data pointers, which stay stable because the fallback keeps the assigned slots
+    for (size_t k = 0; k < po->list.size(); ++k) {
+        po->list[k].dst->data = po->slots[k % po->n_slots]->data;
+    }
+
+    // the previous occupants of the slots were consumed by the work enqueued so far
+    for (int32_t s = 0; s < po->n_slots; ++s) {
+        ggml_backend_event_record(po->ev_consumed[s], po->backend);
+    }
+    while (po->issued < (int32_t) po->list.size() && po->issued < po->n_slots) {
+        po->upload_ahead(po->issued++);
+    }
+    po->active = true;
+}
+
+void llama_context::pf_overlap_graph_end() {
+    pf_overlap_state * po = pf_overlap.get();
+    if (po == nullptr || !po->ok || po->n_tokens == 0) {
+        return;
+    }
+    // AMB_PF_RING_BORROW: the slots go back to the cache: its later fills (on the compute stream) come after every upload
+    if (po->borrow_cache != nullptr && po->active) {
+        ggml_backend_event_record(po->ev_done, po->upload);
+        ggml_backend_event_wait(po->backend, po->ev_done);
+    }
+    if (amb_moe_stats()) {
+        if (!po->active) {
+            LLAMA_LOG_INFO("%s: amb_pf_overlap: large batch (%u tokens): no host expert copies in the graph, inactive\n", __func__, po->n_tokens);
+        } else {
+            LLAMA_LOG_INFO("%s: amb_pf_overlap: large batch (%u tokens): %zu expert tensors, uploaded ahead = %.2f MiB / %" PRId64
+                " tensors / %d layers, compute waits = %" PRId64 " / %.3f ms, fallbacks: serial = %" PRId64 ", unlisted = %" PRId64
+                ", consumed = %d, syncs skipped = %" PRId64 ", slots = %d x %.2f MiB, borrowed = %d (experts evicted = %zu)\n", __func__,
+                po->n_tokens, po->list.size(), po->st_bytes_ahead/1024.0/1024.0, po->st_tensors_ahead, po->st_layers_ahead, po->st_waits,
+                po->st_wait_ms, po->st_serial, po->st_unlisted, po->next, po->st_nosync, po->n_slots, po->slot_size/1024.0/1024.0,
+                (int) (po->borrow_cache != nullptr), po->st_ring_evicted);
+        }
+    }
+    po->active   = false;
+    po->n_tokens = 0;
+}
+
+// AMB_PF_NOSYNC: the scheduler may skip its synchronization before the copy callback of a source the ring will handle
+bool llama_context::sched_copy_nosync(const ggml_tensor * src, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    pf_overlap_state * po = lctx->pf_overlap.get();
+    if (po == nullptr || !po->nosync || !po->active || po->broken || po->src_count.count(src) == 0) {
+        return false;
+    }
+    po->st_nosync++;
+    po->nosync_pending = true;
+    return true;
+}
+
+//
+// AMB_ELASTIC_COMPUTE=1 (default off): the target context's GPU compute buffer, sized for the worst prefill graph, is an
+// elastic (CUDA VMM) buffer mapped in spans; while only small graphs run, the spans above the keep region + one guard
+// chunk are lent to the MoE cache as extra slots at its bank tails (llama-moe-cache.cpp).
+//   give: decode() entry of a batch of <= AMB_ELASTIC_COMPUTE_SMALL_MAX tokens, nothing lent: the cache syncs the device
+//         and maps the spans at its bank tails (zero filled); then the graph reuse and the allocator plan are reset, so
+//         the next graph is planned anew from offset 0 and checked below
+//   take: right after any scheduler allocation whose plan reaches past the keep region (a large ubatch, any other graph,
+//         or as a safety net a small graph, which then raises the keep region), before its inputs are set or anything
+//         is computed; before the compute buffer is freed for a larger one; before the scheduler is recreated; at
+//         teardown. The cache syncs the device, parks the slots on the spans (their experts are dropped, the slot maps no
+//         longer name them) and maps the spans back zero filled
+// Invariant: while lent, every allocation of this scheduler is checked (el_cmp_alloc_cb) before anything is written,
+// so no graph tensor lies in a lent span; graph reuse cannot skip the check because a give resets it. The cache graphs
+// count only on the own slots (n_base), so no graph depends on what is lent. The PF_OVERLAP ring borrows own slots only.
+// The MTP draft context has no MoE cache (it reads its experts from host memory) and its own compute buffer.
+//
+
+void llama_context::el_cmp_init() {
+    if (!amb_env_is_1("AMB_ELASTIC_COMPUTE") || model.no_alloc()) {
+        return;
+    }
+    const char * func = __func__;
+    if (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP || cparams.ctx_other != nullptr) {
+        LLAMA_LOG_INFO("%s: amb_elastic_compute: [draft context] AMB_ELASTIC_COMPUTE=1 applies to the target context only\n", func);
+        return;
+    }
+    const char * why = nullptr;
+    size_t idx = 0;
+    if (model.arch != LLM_ARCH_QWEN4EXP) {
+        why = "only the qwen4exp target is supported";
+    } else if (!moe_cache) {
+        why = "no MoE cache (--moe-cache-mib)";
+    } else if (!moe_cache->elastic()) {
+        why = "the MoE cache has no elastic banks (see the amb_elastic line)";
+    } else {
+        int n_gpu = 0;
+        for (size_t i = 0; i < backend_ptrs.size(); ++i) {
+            const auto t = ggml_backend_dev_type(ggml_backend_get_device(backend_ptrs[i]));
+            if (t == GGML_BACKEND_DEVICE_TYPE_GPU || t == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                n_gpu++;
+                idx = i;
+            }
+        }
+        if (n_gpu != 1) {
+            why = "needs exactly one GPU backend";
+        }
+    }
+    auto env_ll = [](const char * name, long long def, long long lo, long long hi) {
+        const char * v = getenv(name);
+        return std::clamp<long long>(v != nullptr && *v != '\0' ? atoll(v) : def, lo, hi);
+    };
+    const size_t gran       = why ? 0 : moe_cache->elastic_granularity();
+    const size_t span_bytes = why ? 0 : ((size_t) env_ll("AMB_ELASTIC_COMPUTE_CHUNK_MIB", 16, 2, 1024)*1024*1024 + gran - 1)/gran*gran;
+    ggml_backend_buffer_type_t buft = why ? nullptr : moe_cache->elastic_compute_buft(backend_buft[idx], span_bytes);
+    if (!why && buft == nullptr) {
+        why = "the GPU has no elastic compute buffer type";
+    }
+    if (why) {
+        LLAMA_LOG_WARN("%s: amb_elastic_compute: AMB_ELASTIC_COMPUTE=1 refused: %s; the compute buffer stays a plain buffer\n", func, why);
+        return;
+    }
+    el_cmp.reset(new el_cmp_state());
+    el_cmp->backend     = backend_ptrs[idx];
+    el_cmp->idx         = idx;
+    el_cmp->buft        = buft;
+    el_cmp->gran        = gran;
+    el_cmp->slack       = (size_t) env_ll("AMB_ELASTIC_COMPUTE_SLACK_MIB", 16, 0, 4096)*1024*1024;
+    el_cmp->small_max   = env_ll("AMB_ELASTIC_COMPUTE_SMALL_MAX", 8, 1, 32);
+    el_cmp->stats_every = env_ll("AMB_MOE_STATS", 0, 0, 1ll << 40);
+    LLAMA_LOG_INFO("%s: amb_elastic_compute: [target context] AMB_ELASTIC_COMPUTE=1: the %s compute buffer is an elastic (VMM) "
+            "buffer in spans of %.0f MiB; keep region = worst graph of <= %lld tokens + %.0f MiB slack\n", func,
+            ggml_backend_name(el_cmp->backend), span_bytes/1024.0/1024.0, (long long) el_cmp->small_max, el_cmp->slack/1024.0/1024.0);
+}
+
+void llama_context::el_cmp_disable(const char * why) {
+    if (el_cmp && !el_cmp->off) {
+        el_cmp_take("take (lending disabled)");
+        el_cmp->off = true;
+        LLAMA_LOG_WARN("amb_elastic_compute: lending of the compute buffer disabled: %s\n", why);
+    }
+}
+
+// the keep region = the high-water mark of the worst graph of <= small_max tokens: the tg graph, small_max tokens with
+// as many outputs as decode() accepts and with one output, and 3 tokens (an MTP verify). The allocator plans each graph
+// anew from offset 0, so a graph's tensors lie in [0, high water)
+void llama_context::el_cmp_measure_keep(const llama_memory_context_i * mctx) {
+    if (!el_cmp || el_cmp->off || model.no_alloc() || cparams.training) {
+        return;
+    }
+    const bool     verbose = el_cmp->n_measures++ == 0;
+    const uint32_t n_seqs  = cparams.n_seq_max;
+    uint32_t n_sampled = 0;
+    for (const auto & [seq_id, smpl] : sampling.samplers) {
+        n_sampled += seq_id >= 0 && (uint32_t) seq_id < n_seqs ? 1 : 0;
+    }
+    // a sequence with a backend sampler has at most n_outputs_max_per_seq outputs (decode() rejects more)
+    const uint32_t per_seq  = std::max<uint32_t>(1, cparams.n_outputs_max_per_seq);
+    const uint32_t nt_small = std::max<uint32_t>(n_seqs, std::min<uint32_t>((uint32_t) el_cmp->small_max, cparams.n_ubatch));
+    const uint32_t nt_3     = std::max<uint32_t>(n_seqs, std::min<uint32_t>(3, nt_small));
+    auto out_cap = [&](uint32_t nt) {
+        const uint64_t cap = (uint64_t) n_sampled*per_seq + (uint64_t) (n_seqs - n_sampled)*nt;
+        return std::max<uint32_t>(1, (uint32_t) std::min<uint64_t>({ (uint64_t) nt, (uint64_t) cparams.n_outputs_max, cap }));
+    };
+    const uint32_t probes[4][2] = {
+        { n_seqs,   n_seqs           },
+        { nt_small, out_cap(nt_small) },
+        { nt_small, 1                },
+        { nt_3,     out_cap(nt_3)    },
+    };
+    size_t hw = 0;
+    for (const auto & p : probes) {
+        if (!graph_reserve(p[0], n_seqs, p[1], mctx)) {
+            throw std::runtime_error("failed to reserve a small graph (amb_elastic_compute)");
+        }
+        const size_t h = ggml_backend_sched_get_alloc_high_water(sched.get(), el_cmp->backend);
+        llama_log_internal(verbose ? GGML_LOG_LEVEL_INFO : GGML_LOG_LEVEL_DEBUG, "%s: amb_elastic_compute: probe %u tokens, %u outputs: high water %.2f MiB\n",
+                __func__, p[0], p[1], h == SIZE_MAX ? -1.0 : h/1024.0/1024.0);
+        if (h == SIZE_MAX) {
+            el_cmp_disable("the compute buffer is split over several chunks");
+            return;
+        }
+        hw = std::max(hw, h);
+    }
+    const size_t gran = el_cmp->gran;
+    const size_t keep = std::max(el_cmp->keep_floor, (hw + el_cmp->slack + gran - 1)/gran*gran);
+    if (keep == el_cmp->keep) {
+        return;
+    }
+    if (keep > el_cmp->keep) {
+        el_cmp_take("take (keep region grew)"); // the lent spans start above the old keep region
+    }
+    el_cmp->keep = keep;
+    int n_chunks = 0;
+    ggml_backend_buffer_t buf = ggml_backend_sched_get_compute_buffer(sched.get(), el_cmp->backend, &n_chunks);
+    if (buf == nullptr || n_chunks != 1) {
+        el_cmp_disable("the compute buffer is split over several chunks");
+        return;
+    }
+    LLAMA_LOG_INFO("%s: amb_elastic_compute: [target context] keep %.2f MiB (worst graph of <= %lld tokens: %.2f MiB + slack) "
+            "+ guard %.2f MiB; compute buffer %.2f MiB; lendable %.2f MiB, lent to the MoE cache at batches of <= %lld tokens\n",
+            __func__, keep/1024.0/1024.0, (long long) el_cmp->small_max, hw/1024.0/1024.0, gran/1024.0/1024.0,
+            ggml_backend_buffer_get_size(buf)/1024.0/1024.0, moe_cache->elastic_lendable(buf, keep/gran + 1)/1024.0/1024.0,
+            (long long) el_cmp->small_max);
+}
+
+void llama_context::el_cmp_give() {
+    if (!el_cmp || el_cmp->off || el_cmp->keep == 0 || !sched || moe_cache->elastic_lent() > 0) {
+        return;
+    }
+    int n_chunks = 0;
+    ggml_backend_buffer_t buf = ggml_backend_sched_get_compute_buffer(sched.get(), el_cmp->backend, &n_chunks);
+    if (buf == nullptr) {
+        return;
+    }
+    if (n_chunks != 1) {
+        el_cmp_disable("the compute buffer is split over several chunks");
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    // the keep region and one guard chunk (reads past the end of a tensor) stay mapped
+    if (moe_cache->elastic_lend(buf, el_cmp->keep/el_cmp->gran + 1) == 0) {
+        return;
+    }
+    el_cmp->ms_lend += (ggml_time_us() - t0)/1000.0;
+    el_cmp->n_lend++;
+    // nothing computed so far may be replayed or reuse its addresses: the next graph is built, planned from offset 0 and
+    // checked by el_cmp_alloc_cb
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_invalidate_alloc(sched.get());
+    if (el_cmp->n_lend <= 4 || el_cmp->n_lend % 32 == 0) {
+        el_cmp_log("give");
+    }
+}
+
+void llama_context::el_cmp_take(const char * why) {
+    if (!el_cmp || !moe_cache || moe_cache->elastic_lent() == 0) {
+        return;
+    }
+    const int64_t t0 = ggml_time_us();
+    el_cmp->dropped += moe_cache->elastic_take();
+    el_cmp->ms_take += (ggml_time_us() - t0)/1000.0;
+    el_cmp->n_take++;
+    if (el_cmp->n_take <= 4 || el_cmp->n_take % 32 == 0) {
+        el_cmp_log(why);
+    }
+}
+
+void llama_context::el_cmp_log(const char * event) const {
+    const el_cmp_state & e = *el_cmp;
+    LLAMA_LOG_INFO("amb_elastic_compute: %s: keep=%.1f MiB lent=%.1f MiB gives=%llu takes=%llu net=%llu give_ms_avg=%.2f "
+            "take_ms_avg=%.2f experts_dropped=%llu%s cache: %s\n", event, e.keep/1024.0/1024.0,
+            moe_cache->elastic_lent()/1024.0/1024.0, (unsigned long long) e.n_lend, (unsigned long long) e.n_take,
+            (unsigned long long) e.n_net, e.n_lend ? e.ms_lend/e.n_lend : 0.0, e.n_take ? e.ms_take/e.n_take : 0.0,
+            (unsigned long long) e.dropped, e.off ? " (disabled)" : "", moe_cache->elastic_describe().c_str());
+}
+
+// after every allocation of the scheduler (addresses set, nothing written yet)
+void llama_context::el_cmp_alloc_cb(ggml_backend_sched_t sched, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    el_cmp_state * e = lctx->el_cmp.get();
+    if (e == nullptr || lctx->moe_cache->elastic_lent() == 0) {
+        return;
+    }
+    int n_chunks = 0;
+    ggml_backend_sched_get_compute_buffer(sched, e->backend, &n_chunks);
+    const size_t hw = n_chunks == 1 ? ggml_backend_sched_get_alloc_high_water(sched, e->backend) : SIZE_MAX;
+    if (hw <= e->keep) {
+        return;
+    }
+    if (e->ntok < 1 || e->ntok > e->small_max) {
+        lctx->el_cmp_take(e->ntok > 0 ? "take (large graph)" : "take (other graph)");
+        return;
+    }
+    // the safety net: a small graph past the keep region (the measurement missed it): back before it is computed, and
+    // the keep region raised for good
+    e->n_net++;
+    lctx->el_cmp_take("take (safety net: small graph past the keep region)");
+    if (hw == SIZE_MAX) {
+        lctx->el_cmp_disable("a small graph uses more than one compute buffer chunk");
+        return;
+    }
+    e->keep_floor = std::max(e->keep_floor, (hw + e->slack + e->gran - 1)/e->gran*e->gran);
+    e->keep       = std::max(e->keep, e->keep_floor);
+    if (e->n_net == 1) {
+        LLAMA_LOG_WARN("amb_elastic_compute: a %lld-token graph needs %.2f MiB of the compute buffer, past the keep region: "
+                "taken back, keep region raised to %.2f MiB\n", (long long) e->ntok, hw/1024.0/1024.0, e->keep/1024.0/1024.0);
+    }
+}
+
+// right before the compute buffer is freed to be reallocated larger
+void llama_context::el_cmp_buffer_free_cb(ggml_backend_sched_t sched, ggml_backend_t backend, void * user_data) {
+    GGML_UNUSED(sched);
+    auto * lctx = static_cast<llama_context *>(user_data);
+    if (lctx->el_cmp && backend == lctx->el_cmp->backend) {
+        lctx->el_cmp_take("take (compute buffer reallocated)");
+    }
+}
+
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
+    // AMB_PF_NOSYNC: the scheduler skipped its synchronization for this copy because sched_copy_nosync matched src; the
+    // ring path (keyed by dst) orders itself, so it goes first; any other path gets the synchronization here
+    if (pf_overlap_state * po = lctx->pf_overlap.get(); po != nullptr && po->nosync_pending) {
+        po->nosync_pending = false;
+        const auto it = po->index_of.find(dst);
+        if (po->active && it != po->index_of.end()) {
+            po->copy(backend, it->second, src, graph, amb_moe_stats());
+            return true;
+        }
+        ggml_backend_synchronize(backend);
+    }
+
     // the slot maps of the MoE cache
-    if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
+    if (lctx->moe_cache_p() && lctx->moe_cache_p()->copy(backend, src, dst, graph)) {
         return true;
+    }
+
+    // AMB_PF_OVERLAP: an expert copy of the large-batch graph that was redirected to a slot (no ids readback)
+    if (pf_overlap_state * po = lctx->pf_overlap.get(); po != nullptr && po->active) {
+        const auto it = po->index_of.find(dst);
+        if (it != po->index_of.end()) {
+            po->copy(backend, it->second, src, graph, amb_moe_stats());
+            return true;
+        }
+        po->st_unlisted++; // not redirected: the old path below copies into the scheduler copy as before
     }
 
     auto & st = lctx->copy_experts;
@@ -3372,16 +4273,56 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         ggml_backend_synchronize(backend);
 
         st.used.assign(n_expert, false);
+        st.n_selected = 0;
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
                 GGML_ASSERT(id >= 0 && id < n_expert);
+                st.n_selected += st.used[id] ? 0 : 1;
                 st.used[id] = true;
             }
         }
 
         st.ids = ids;
     }
+
+    st.n_tensors++;
+
+    // AMB_MOE_BIGBATCH_FULL: most experts are selected, upload the whole tensor in one copy
+    // no padding is needed, the copy of the last expert has none in the path below either
+    if (amb_moe_bigbatch_full() && st.n_selected*10 >= n_expert*9) {
+        GGML_ASSERT(ggml_nbytes(dst) == ggml_nbytes(src));
+        ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));
+        st.n_full_tensor++;
+        st.n_from_host     += n_expert;
+        st.bytes_from_host += ggml_nbytes(src);
+        return true;
+    }
+
+    // AMB_MOE_BIGBATCH_BYPASS: upload all selected experts from host memory as without a cache
+    // large batches only read the cache, so skipping it leaves its contents and LRU state unchanged
+    llama_moe_cache * cache = amb_moe_bigbatch_bypass() ? nullptr : lctx->moe_cache_p();
+
+    // AMB_MOE_BATCH_COPY_BIG: the host uploads of this tensor are collected and issued with one batched call after the
+    // loop; they write disjoint ranges of dst (the cache copies write other, selected experts), so the order does not matter
+    typedef bool (*batch_fn_t)(ggml_backend_t, void **, const void **, const size_t *, size_t);
+    batch_fn_t batch_fn = nullptr;
+    if (amb_moe_batch_copy_big()) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        batch_fn = reg ? (batch_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_memcpy_batch_async") : nullptr;
+    }
+    std::vector<void *>       b_dsts;
+    std::vector<const void *> b_srcs;
+    std::vector<size_t>       b_sizes;
+    auto upload = [&](size_t offset, size_t size) {
+        if (batch_fn != nullptr) {
+            b_dsts.push_back((char *) dst->data + offset);
+            b_srcs.push_back((const uint8_t *) src->data + offset);
+            b_sizes.push_back(size);
+        } else {
+            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+        }
+    };
 
     // group consecutive experts and copy them together
     for (int64_t first = 0; first < n_expert; ) {
@@ -3396,15 +4337,19 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
         // the experts in the MoE cache are copied from device memory, the others are uploaded
         int64_t next = first;
-        for (int64_t e = first; e <= last && lctx->moe_cache; ) {
-            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+        for (int64_t e = first; e <= last && cache; ) {
+            const int64_t n = cache->copy_experts(backend, src, dst, e, last);
             if (n == 0) {
                 e++;
                 continue;
             }
             if (next < e) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                upload(next*expert_size, (e - next)*expert_size);
+                st.n_from_host     += e - next;
+                st.bytes_from_host += (e - next)*expert_size;
             }
+            st.n_from_cache     += n;
+            st.bytes_from_cache += n*expert_size;
             e   += n;
             next = e;
         }
@@ -3414,10 +4359,20 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            upload(offset, size);
+            st.n_from_host     += last + 1 - next;
+            st.bytes_from_host += size;
         }
 
         first = last + 1;
+    }
+
+    if (!b_sizes.empty()) {
+        if (b_sizes.size() < 2 || !batch_fn(backend, b_dsts.data(), b_srcs.data(), b_sizes.data(), b_sizes.size())) {
+            for (size_t k = 0; k < b_sizes.size(); ++k) {
+                ggml_backend_tensor_set_async(backend, dst, b_srcs[k], (const char *) b_dsts[k] - (const char *) dst->data, b_sizes[k]);
+            }
+        }
     }
 
     return true;
@@ -4338,6 +5293,9 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
         for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
             ret[buft].context += size;
         }
+    }
+    for (const auto & [buft, size] : pf_overlap_memory_breakdown()) {
+        ret[buft].context += size;
     }
     if (model.no_alloc()) {
         for (size_t i = 0; i < backends.size(); ++i) {

@@ -1241,8 +1241,18 @@ struct ggml_backend_sched {
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
 
+    // AMB_PF_NOSYNC, see ggml_backend_sched_set_copy_nosync_callback (NULL: always synchronize)
+    ggml_backend_sched_copy_nosync_callback callback_copy_nosync;
+    void * callback_copy_nosync_user_data;
+
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
+
+    // AMB_ELASTIC_COMPUTE, see ggml_backend_sched_set_alloc_callback / set_buffer_free_callback
+    ggml_backend_sched_alloc_callback callback_alloc;
+    void * callback_alloc_user_data;
+    ggml_backend_sched_buffer_free_callback callback_buffer_free;
+    void * callback_buffer_free_user_data;
 
     char * context_buffer;
     size_t context_buffer_size;
@@ -2196,6 +2206,9 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     // wait for the split backend to finish using the input before overwriting it
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
+    } else if (sched->callback_copy_nosync != NULL && sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
+               sched->callback_copy_nosync(input, sched->callback_copy_nosync_user_data)) {
+        // AMB_PF_NOSYNC: the copy callback below orders its work itself (events); the earlier splits keep running
     } else {
         ggml_backend_synchronize(split_backend);
     }
@@ -2542,6 +2555,11 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     sched->is_alloc = true;
 
+    // AMB_ELASTIC_COMPUTE: the addresses are set, nothing was written to the tensors yet
+    if (sched->callback_alloc != NULL) {
+        sched->callback_alloc(sched, sched->callback_alloc_user_data);
+    }
+
     return true;
 }
 
@@ -2591,10 +2609,57 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     sched->callback_copy_user_data = user_data;
 }
 
+void ggml_backend_sched_set_copy_nosync_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_nosync_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_copy_nosync           = callback;
+    sched->callback_copy_nosync_user_data = user_data;
+}
+
 void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {
     GGML_ASSERT(sched);
     sched->callback_realloc = callback;
     sched->callback_realloc_user_data = user_data;
+}
+
+// AMB_ELASTIC_COMPUTE
+
+void ggml_backend_sched_set_alloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_alloc_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_alloc = callback;
+    sched->callback_alloc_user_data = user_data;
+}
+
+static void ggml_backend_sched_buffer_free_tramp(void * user_data, int buffer_id) {
+    ggml_backend_sched_t sched = (ggml_backend_sched_t) user_data;
+    if (sched->callback_buffer_free != NULL && buffer_id >= 0 && buffer_id < sched->n_backends) {
+        sched->callback_buffer_free(sched, sched->backends[buffer_id], sched->callback_buffer_free_user_data);
+    }
+}
+
+void ggml_backend_sched_set_buffer_free_callback(ggml_backend_sched_t sched, ggml_backend_sched_buffer_free_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_buffer_free = callback;
+    sched->callback_buffer_free_user_data = user_data;
+    ggml_gallocr_set_buffer_free_callback(sched->galloc, callback ? ggml_backend_sched_buffer_free_tramp : NULL, sched);
+}
+
+size_t ggml_backend_sched_get_alloc_high_water(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    GGML_ASSERT(sched);
+    const int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
+    return ggml_gallocr_get_high_water(sched->galloc, backend_index);
+}
+
+ggml_backend_buffer_t ggml_backend_sched_get_compute_buffer(ggml_backend_sched_t sched, ggml_backend_t backend, int * n_chunks) {
+    GGML_ASSERT(sched);
+    const int backend_index = ggml_backend_sched_backend_id(sched, backend);
+    GGML_ASSERT(backend_index >= 0 && backend_index < sched->n_backends);
+    return ggml_gallocr_get_chunk0(sched->galloc, backend_index, n_chunks);
+}
+
+void ggml_backend_sched_invalidate_alloc(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    ggml_gallocr_invalidate(sched->galloc);
 }
 
 int ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched) {

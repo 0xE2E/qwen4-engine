@@ -22,6 +22,7 @@
 
 #include <array>
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cfloat>
 #include <cstdio>
@@ -1464,6 +1465,13 @@ struct ggml_tensor_extra_gpu {
 
 // defined in graph.cuh
 struct ggml_cuda_graph;
+
+// AMB_H2D_ZC: counters of one backend context (printed and reset by its stats line)
+struct ggml_cuda_amb_zc_stats {
+    std::atomic<uint64_t> calls{0}, copies{0}, bytes{0}, narrow{0}, checked{0}, attempts{0};
+    std::atomic<uint64_t> fb_not_pinned{0}, fb_capturing{0}, fb_not_compute{0}, fb_too_big{0};
+    std::atomic<uint64_t> fb_pending_err{0}, fb_launch_err{0}, skipped_not_h2d{0};
+};
 struct ggml_cuda_stream_context;
 
 struct ggml_cuda_src1_cache {
@@ -1518,6 +1526,14 @@ struct ggml_backend_cuda_context {
 #endif
 
     int curr_stream_no = 0;
+
+    // AMB_H2D_ZC: true once this backend has run a graph (its stream is a compute stream; private upload backends
+    // that only copy never set it and keep the DMA path), plus the AMB_H2D_ZC_CHECK scratch buffers
+    std::atomic<bool> amb_zc_compute{false};
+    ggml_cuda_amb_zc_stats amb_zc_stats; // this backend's counters (per context, not process-wide)
+    void *  amb_zc_scratch     = nullptr;
+    size_t  amb_zc_scratch_len = 0;
+    int *   amb_zc_flag        = nullptr;
 
 #ifdef USE_CUDA_GRAPH
     // only the time-based sweep bounds this map: a count cap would evict in-use graphs (tensor split needs ~2 * n_layers + 1 per device and shape)

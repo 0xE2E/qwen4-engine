@@ -73,6 +73,18 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// AMB_ELASTIC_COMPUTE: lending the unused top of a compute buffer
+// the highest end (offset + allocated size) of any tensor the current assignment (the last reserve) places in buffer
+// buffer_id, 0 if none, SIZE_MAX if a chunk other than the first one is used
+GGML_API size_t ggml_gallocr_get_high_water(ggml_gallocr_t galloc, int buffer_id);
+// the backend buffer of the first chunk of buffer buffer_id (NULL if none) and its number of chunks
+GGML_API ggml_backend_buffer_t ggml_gallocr_get_chunk0(ggml_gallocr_t galloc, int buffer_id, int * n_chunks);
+// forget the current assignment: the next ggml_gallocr_alloc_graph needs a reserve, which plans from offset 0
+GGML_API void ggml_gallocr_invalidate(ggml_gallocr_t galloc);
+// called right before an existing buffer is freed to be reallocated by a reserve
+typedef void (*ggml_gallocr_buffer_free_callback)(void * user_data, int buffer_id);
+GGML_API void ggml_gallocr_set_buffer_free_callback(ggml_gallocr_t galloc, ggml_gallocr_buffer_free_callback callback, void * user_data);
+
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
 

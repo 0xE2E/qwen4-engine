@@ -5588,7 +5588,7 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
 
     if (mask) {
         GGML_ASSERT(mask->type == GGML_TYPE_F16);
-        GGML_ASSERT(ggml_is_contiguous(mask));
+        GGML_ASSERT(ggml_is_contiguous(mask) || ggml_top_k_mask_is_virtual(mask));
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
 
         GGML_ASSERT(q->ne[2] % mask->ne[2] == 0);
@@ -6992,6 +6992,41 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[4] = extra;
 
     return result;
+}
+
+struct ggml_tensor * ggml_top_k_mask_virtual(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * score,
+        struct ggml_tensor  * blocks,
+        struct ggml_tensor  * extra) {
+    GGML_ASSERT(mask->type == GGML_TYPE_F16 && ggml_is_contiguous(mask) && ggml_nrows(mask) == 1);
+    GGML_ASSERT(top_k->ne[2] == 1 && top_k->ne[3] == 1);
+    // the checks of the materialized op on the same arguments (its result is discarded: no memory, never computed)
+    ggml_top_k_mask(ctx, mask, top_k, score, blocks, extra);
+
+    // a 1-row view of the mask, widened to the result shape with row stride 0
+    struct ggml_tensor * result = ggml_view_1d(ctx, mask, mask->ne[0], 0);
+    result->ne[1] = top_k->ne[1];
+    result->nb[1] = 0;
+    result->nb[2] = 0;
+    result->nb[3] = 0;
+
+    result->op     = GGML_OP_TOP_K_MASK;
+    result->src[0] = mask;
+    result->src[1] = top_k;
+    result->src[2] = score;
+    result->src[3] = blocks;
+    result->src[4] = extra;
+    memset(result->op_params, 0, sizeof(result->op_params)); // the view's offset (0) is kept in view_offs
+    ggml_set_op_params_i32(result, 0, 1);
+
+    return result;
+}
+
+bool ggml_top_k_mask_is_virtual(const struct ggml_tensor * t) {
+    return t != NULL && t->op == GGML_OP_TOP_K_MASK && ggml_get_op_params_i32(t, 0) == 1;
 }
 
 ////////////////////////////////////////////////////////////////////////////////

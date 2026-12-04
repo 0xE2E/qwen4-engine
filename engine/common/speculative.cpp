@@ -2189,6 +2189,18 @@ public:
     }
 };
 
+// AMB_MTP_UBATCH=N (default unset): micro-batch size of an MTP draft context (one decoder block on the target's weights).
+// It receives the whole target batch, but its compute buffer is sized for its own worst-case micro-batch: at the target's
+// 4096 tokens the dense attention mask of a 128K context alone is ~1 GiB, memory the MoE cache can use instead.
+// common_fit_params (common.cpp) applies the same cap to the draft context it sizes.
+static void amb_mtp_ubatch(llama_context_params & cparams) {
+    const char * v = getenv("AMB_MTP_UBATCH");
+    const int n = v != nullptr ? atoi(v) : 0;
+    if (n > 0 && (uint32_t) n < cparams.n_ubatch) {
+        cparams.n_ubatch = (uint32_t) n;
+    }
+}
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -3616,6 +3628,7 @@ common_speculative_init_result::common_speculative_init_result(
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
 
+        amb_mtp_ubatch(cparams);
         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
         if (ctx_dft == nullptr) {
             LOG_ERR("%s: failed to create MTP context\n", __func__);

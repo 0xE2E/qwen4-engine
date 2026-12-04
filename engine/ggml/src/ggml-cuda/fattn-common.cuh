@@ -1051,6 +1051,17 @@ static __global__ void flash_attn_mask_to_KV_max(
     KV_max[sequence*ne31 + jt] = KV_max_sj;
 }
 
+// AMB_QSA_DIRECT (top-k-mask.cu): the per-query index lists of a virtual top-k mask, built from its picks
+// the dense rows of a virtual top-k mask, contiguous [n_kv, ne1, ne2, ne3], for kernels that cannot read it directly
+void ggml_cuda_top_k_mask_materialize(ggml_backend_cuda_context & ctx, const ggml_tensor * vmask, half * dst);
+
+void ggml_cuda_top_k_mask_virtual_indices(const ggml_tensor * vmask, int32_t * indices, int32_t * counts, int n_queries,
+        int n_kv_max, cudaStream_t stream);
+// tiles of 8 queries: union lists plus the compact mask [n_queries][n_kv_max] that the sparse kernel then reads by list
+// position (signalled to the kernel by a negative mask row stride)
+void ggml_cuda_top_k_mask_virtual_indices_wide(const ggml_tensor * vmask, int32_t * indices, int32_t * counts, half * cmask,
+        int n_queries, int n_kv_max, cudaStream_t stream);
+
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, cudaStream_t stream);
 
@@ -1346,6 +1357,31 @@ void launch_fattn(
 
     ggml_cuda_pool & pool = ctx.pool();
     cudaStream_t main_stream = ctx.stream();
+
+    // AMB_QSA_DIRECT: a virtual top-k mask has no rows of its own. The sparse gather with 1 or 8 queries per list builds
+    // its lists (and for 8, a compact mask) from the picks; any other kernel gets the rows materialized in pool memory
+    // (allocated first: the pool frees in reverse order of allocation)
+    ggml_cuda_pool_alloc<half> mask_mat_buf(pool);
+    ggml_tensor mask_mat;
+    const bool mask_virtual = ggml_top_k_mask_is_virtual(mask) && use_sparse && (ncols1 == 1 || ncols1 == 8);
+    if (ggml_top_k_mask_is_virtual(mask) && !mask_virtual) {
+        mask_mat_buf.alloc(ggml_nelements(mask));
+        ggml_cuda_top_k_mask_materialize(ctx, mask, mask_mat_buf.ptr);
+        mask_mat = *mask;
+        mask_mat.op       = GGML_OP_NONE;
+        mask_mat.view_src = nullptr;
+        memset(mask_mat.op_params, 0, sizeof(mask_mat.op_params));
+        mask_mat.data  = mask_mat_buf.ptr;
+        mask_mat.nb[1] = mask_mat.ne[0]*sizeof(half);
+        mask_mat.nb[2] = mask_mat.nb[1]*mask_mat.ne[1];
+        mask_mat.nb[3] = mask_mat.nb[2]*mask_mat.ne[2];
+        mask = &mask_mat;
+    }
+    // the mask as the kernel reads it; a virtual mask with 8-query tiles is replaced by its compact mask below
+    const half * mask_data = mask ? (const half *) mask->data : nullptr;
+    int32_t mask_s31 = mask ? int32_t(mask->nb[1] / sizeof(half)) : 0;
+    int64_t mask_s32 = mask ? int64_t(mask->nb[2] / sizeof(half)) : 0;
+    int64_t mask_s33 = mask ? int64_t(mask->nb[3] / sizeof(half)) : 0;
     const int id  = ggml_cuda_get_device();
     const int cc  = ggml_cuda_info().devices[id].cc;
     const int nsm = ggml_cuda_info().devices[id].nsm;
@@ -1354,6 +1390,7 @@ void launch_fattn(
         ggml_cuda_flash_attn_ext_get_f16_extra_data(KQV, need_f16_K, need_f16_V);
 
     ggml_cuda_pool_alloc<int>    KV_max(pool);
+    ggml_cuda_pool_alloc<half>   cmask(pool); // AMB_QSA_DIRECT compact mask; the pool frees in reverse order of allocation
     ggml_cuda_pool_alloc<float>  dst_tmp(pool);
     ggml_cuda_pool_alloc<float2> dst_tmp_meta(pool);
 
@@ -1470,7 +1507,34 @@ void launch_fattn(
         const size_t n_lists = size_t(ntiles_x) * mask->ne[3];
 
         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists);
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        if (mask_virtual && ncols1 == 1) {
+            // the stride-0 view gives every query the mask row: a list holds only cells its query keeps
+            ggml_cuda_top_k_mask_virtual_indices(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], n_kv_max, main_stream);
+        } else if (mask_virtual) {
+            cmask.alloc(size_t(Q->ne[1])*n_kv_max);
+            ggml_cuda_top_k_mask_virtual_indices_wide(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, cmask.ptr,
+                Q->ne[1], n_kv_max, main_stream);
+            mask_data = cmask.ptr;
+            mask_s31  = -n_kv_max;
+            mask_s32  = 0;
+            mask_s33  = 0;
+        } else {
+            ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, KV_max.ptr + size_t(n_kv_max)*n_lists, Q->ne[1], ncols1, n_kv_max, main_stream);
+        }
+
+        // AMB_FA_SPARSE_STATS=1 (diagnostic, default off, synchronizes): union size of the tiles' index lists vs K/V rows
+        static const bool amb_sparse_stats = [] { const char * v = getenv("AMB_FA_SPARSE_STATS"); return v != nullptr && strcmp(v, "1") == 0; }();
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (amb_sparse_stats && Q->ne[1] > 32 && cudaStreamIsCapturing(main_stream, &capture) == cudaSuccess && capture == cudaStreamCaptureStatusNone) {
+            std::vector<int32_t> counts(n_lists);
+            CUDA_CHECK(cudaMemcpyAsync(counts.data(), KV_max.ptr + size_t(n_kv_max)*n_lists, n_lists*sizeof(int32_t), cudaMemcpyDeviceToHost, main_stream));
+            CUDA_CHECK(cudaStreamSynchronize(main_stream));
+            int64_t sum = 0; int32_t mx = 0;
+            for (int32_t c : counts) { sum += c; mx = std::max(mx, c); }
+            GGML_LOG_INFO("amb_fa_sparse_stats: queries = %lld, K/V rows = %lld, tiles = %zu x %d queries, union per tile: mean = %.0f, max = %d, "
+                "n_kv_max = %d, mean/rows = %.3f\n", (long long) Q->ne[1], (long long) K->ne[1], n_lists, ncols1,
+                n_lists ? (double) sum/n_lists : 0.0, mx, n_kv_max, n_lists ? (double) sum/n_lists/K->ne[1] : 0.0);
+        }
     }
 
     // Optional optimization where the mask is scanned to determine whether part of the calculation can be skipped.
@@ -1629,7 +1693,7 @@ void launch_fattn(
         (const float2 *) Q->data,
         (const char *) K_data,
         (const char *) V_data,
-        mask ? ((const half *) mask->data) : nullptr,
+        mask_data,
         sinks ? ((const float *) sinks->data) : nullptr,
         KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
@@ -1641,9 +1705,9 @@ void launch_fattn(
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? int32_t(mask->nb[1] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
-        mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
+        mask_s31,
+        mask_s32,
+        mask_s33,
         fattn_bias_indexed{bias_indexed ? (const float   *) bias->data : nullptr,
                            bias_indexed ? (const int32_t *) bias_idxs->data : nullptr,
                            bias_indexed ? bias->ne[0] : 0,

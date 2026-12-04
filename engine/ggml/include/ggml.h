@@ -2643,6 +2643,20 @@ extern "C" {
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
 
+    // AMB_QSA_DIRECT: the same selection, never materialized. mask must be one row [n_kv] that ggml_top_k_mask would
+    // copy into every row; the result is a view of it with row stride 0 (no memory of its own), and its only reader
+    // may be a CUDA flash attention, which builds each row's index list from the picks itself (sparse gather,
+    // one query per list) and reads the mask row through the stride-0 view
+    GGML_API struct ggml_tensor * ggml_top_k_mask_virtual(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * score,
+            struct ggml_tensor  * blocks,
+            struct ggml_tensor  * extra);
+
+    GGML_API bool ggml_top_k_mask_is_virtual(const struct ggml_tensor * t);
+
     // custom operators
 
     typedef void (*ggml_custom1_op_t)(struct ggml_tensor * dst , const struct ggml_tensor * a, int ith, int nth, void * userdata);

@@ -1,3 +1,4 @@
+#include <cstring>
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -655,6 +656,21 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+
+    // AMB_MTP_CROP=1 (default off): as the last layer of the main graph does, drop the rows that produce no output once
+    // attention has written the KV cache: a prompt batch then runs the block's FFN (and MoE) on its output rows only
+    // instead of on every token. Only when h_nextn is read at the output rows alone (crop_before_nextn)
+    static const bool mtp_crop = [] { const char * v = getenv("AMB_MTP_CROP"); return v != nullptr && strcmp(v, "1") == 0; }();
+    const bool crop = mtp_crop && crop_before_nextn(inp_out_ids);
+    if (crop) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        attn_mix.inject = ggml_get_rows(ctx0, attn_mix.inject, inp_out_ids);
+
+        res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+        res_hc = ggml_get_rows(ctx0, res_hc, inp_out_ids);
+        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+    }
+
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
@@ -663,8 +679,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 
     // the next draft step reads this residual as its h
-    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
-    ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+    ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+    ggml_tensor * flat_out = crop ? flat : inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
     res->t_h_nextn = cparams.embeddings_nextn_masked ? flat_out : flat;
     cb(res->t_h_nextn, "h_nextn", il);
     ggml_build_forward_expand(gf, res->t_h_nextn);
@@ -898,7 +914,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
-        ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+        // AMB_QSA_DIRECT=1 (default off): the selection is not materialized ([n_kv, n_tokens] f16 per layer, ~1 GiB of
+        // compute buffer at 128K x 4096); flash attention builds each token's index list from the picks
+        static const bool qsa_direct = [] { const char * v = getenv("AMB_QSA_DIRECT"); return v != nullptr && strcmp(v, "1") == 0; }();
+        ggml_tensor * sel  = qsa_direct && cparams.flash_attn ?
+            ggml_top_k_mask_virtual(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs) :
+            ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
 
@@ -1004,7 +1025,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
     GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
-    sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+    if (ggml_top_k_mask_is_virtual(sel)) {
+        GGML_ASSERT(n_stream == 1 && "AMB_QSA_DIRECT supports one KV stream");
+    } else {
+        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
+    }
     cb(sel, "kq_mask_qsa", il);
 
     ggml_tensor * cur = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
@@ -1501,13 +1526,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
 
-    ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-    ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-    ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
-    y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-    ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    ggml_tensor * conv_out = nullptr;
+    // AMB_PLE_CONV_SHIFT=1 (default off): the sum of kern shifted views times the per-channel weights, instead of im2col
+    // (a kern-times copy of the activations, written with a poor access pattern) + mul_mat + permute; float order differs
+    static const bool amb_ple_conv_shift = [] { const char * v = getenv("AMB_PLE_CONV_SHIFT"); return v != nullptr && strcmp(v, "1") == 0; }();
+    if (amb_ple_conv_shift) {
+        ggml_tensor * acc = nullptr;
+        // the broadcast multiply takes f32 (or f16) with element-aligned strides; the weight is tiny (kern x hc_dim)
+        ggml_tensor * wf = w->type == GGML_TYPE_F32 ? w : ggml_cast(ctx0, w, GGML_TYPE_F32);
+        for (int64_t k = 0; k < kern; ++k) {
+            // padded[t + k*dil, c, s] for t in [0, n_seq_tokens): [n_seq_tokens, hc_dim, n_seqs]
+            ggml_tensor * xs = ggml_view_3d(ctx0, padded, n_seq_tokens, hc_dim, n_seqs, padded->nb[1], padded->nb[2],
+                    (size_t) (k*dil)*padded->nb[0]);
+            // w[k, 0, c]: [1, hc_dim, 1], broadcast over tokens and sequences
+            ggml_tensor * wk = ggml_view_3d(ctx0, wf, 1, hc_dim, 1, wf->nb[2], wf->nb[2]*hc_dim, (size_t) k*wf->nb[0]);
+            ggml_tensor * term = ggml_mul(ctx0, xs, wk);
+            acc = acc == nullptr ? term : ggml_add(ctx0, acc, term);
+        }
+        acc = ggml_cont(ctx0, ggml_permute(ctx0, acc, 1, 0, 2, 3)); // [hc_dim, n_seq_tokens, n_seqs]
+        conv_out = ggml_reshape_3d(ctx0, acc, hc_dim, n_seq_tokens, n_seqs);
+    } else {
+        ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
+        ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+        ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+        ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+        ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
+        y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    }
 
     conv_out = ggml_silu(ctx0, conv_out);
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);

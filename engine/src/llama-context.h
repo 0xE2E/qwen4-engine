@@ -320,6 +320,7 @@ private:
 
     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+    static bool sched_copy_nosync(const ggml_tensor * src, void * user_data); // AMB_PF_NOSYNC
 
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
@@ -350,6 +351,11 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    // AMB_MTP_SHARED_CACHE=1: an MTP draft context (no cache of its own) reads its experts through the target context's
+    // cache (not owned; the target outlives the draft). The two contexts run in turn on one thread, and each hands over
+    // only after its outputs were read back, so they never use the cache at the same time
+    llama_moe_cache * moe_cache_shared = nullptr;
+    llama_moe_cache * moe_cache_p() const { return moe_cache ? moe_cache.get() : moe_cache_shared; }
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
@@ -446,15 +452,70 @@ private:
         const ggml_tensor *  ids = nullptr;
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
+        int64_t              n_selected = 0; // distinct experts selected by ids
+
+        // AMB_MOE_STATS: per graph compute, logged by graph_compute
+        int64_t n_from_cache     = 0; // experts copied device-to-device from the MoE cache
+        size_t  bytes_from_cache = 0;
+        int64_t n_from_host      = 0; // experts uploaded from host memory (bytes include the MMQ padding)
+        size_t  bytes_from_host  = 0;
+        int64_t n_full_tensor    = 0; // tensors uploaded whole (AMB_MOE_BIGBATCH_FULL)
+        int64_t n_tensors        = 0; // expert tensors handled by sched_copy_experts
 
         void reset() {
             ids = nullptr;
             ids_data.clear();
             used.clear();
+            n_selected       = 0;
+            n_from_cache     = 0;
+            bytes_from_cache = 0;
+            n_from_host      = 0;
+            bytes_from_host  = 0;
+            n_full_tensor    = 0;
+            n_tensors        = 0;
         }
     };
 
     copy_experts_info copy_experts;
+
+    // AMB_PF_OVERLAP (default off): large-batch expert uploads into a ring of device slots ahead of compute, see llama-context.cpp
+    struct pf_overlap_state;
+    struct pf_overlap_deleter { void operator()(pf_overlap_state * p) const; };
+    std::unique_ptr<pf_overlap_state, pf_overlap_deleter> pf_overlap;
+    uint32_t pf_overlap_n_tokens = 0; // ubatch size of the graph process_ubatch is computing, 0 for other graphs
+
+    void pf_overlap_init();
+    void pf_overlap_graph_begin(ggml_cgraph * gf);
+    void pf_overlap_graph_end();
+    std::map<ggml_backend_buffer_type_t, size_t> pf_overlap_memory_breakdown() const;
+
+    // AMB_ELASTIC_COMPUTE (default off): the target context lends the top of its GPU compute buffer to the MoE cache
+    // while only small graphs run, see llama-context.cpp
+    struct el_cmp_state {
+        ggml_backend_t             backend = nullptr; // the GPU backend whose compute buffer is lent
+        size_t                     idx     = 0;       // its index in backend_ptrs / backend_buft
+        ggml_backend_buffer_type_t buft    = nullptr; // its elastic (span) buffer type, given to the scheduler
+        size_t   gran        = 0;
+        size_t   slack       = 0;
+        size_t   keep        = 0;     // keep region [0, keep): worst small graph + slack, whole chunks (0: not measured)
+        size_t   keep_floor  = 0;     // raised by the safety net, kept by later measurements
+        int64_t  small_max   = 8;     // AMB_ELASTIC_COMPUTE_SMALL_MAX
+        int64_t  ntok        = 0;     // tokens of the ubatch process_ubatch is allocating, 0 for other graphs
+        int64_t  stats_every = 0;     // AMB_MOE_STATS: periodic line every N decode batches
+        bool     off         = false;
+        uint64_t n_lend = 0, n_take = 0, n_net = 0, n_batches = 0, n_measures = 0, dropped = 0;
+        double   ms_lend = 0.0, ms_take = 0.0;
+    };
+    std::unique_ptr<el_cmp_state> el_cmp;
+
+    void el_cmp_init();
+    void el_cmp_measure_keep(const llama_memory_context_i * mctx);
+    void el_cmp_give();
+    void el_cmp_take(const char * why);
+    void el_cmp_disable(const char * why);
+    void el_cmp_log(const char * event) const;
+    static void el_cmp_alloc_cb(ggml_backend_sched_t sched, void * user_data);
+    static void el_cmp_buffer_free_cb(ggml_backend_sched_t sched, ggml_backend_t backend, void * user_data);
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different

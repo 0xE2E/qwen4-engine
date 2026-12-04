@@ -4,6 +4,7 @@
 
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 struct llama_model;
@@ -42,7 +43,10 @@ class llama_moe_cache {
 public:
     // backends are all the backends of the context, each GPU gets its own cache of the given size for the layers assigned to it
     // cpu_share is the share of the misses computed on the CPU instead of uploaded
-    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share);
+    // elastic: AMB_ELASTIC_COMPUTE banks asked (target context only), elastic_va: bytes of address space per device for
+    // lent spans (0 in the --fit pass: the own slots are the same either way)
+    llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share,
+            bool elastic = false, size_t elastic_va = 0);
     ~llama_moe_cache();
 
     // the experts of w in the cache, nullptr if w is not cached
@@ -70,6 +74,30 @@ public:
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
+
+    // AMB_PF_RING_BORROW: the large-batch upload ring borrows byte ranges of the device banks (no memory of its own)
+    // ring_plan (once, after allocation): places up to n_want ring slots of slot_size bytes in the banks, at the same slot
+    // range of the banks of a group, and returns how many fit; ptrs: their device addresses in buf
+    int32_t ring_plan(size_t slot_size, int32_t n_want, std::vector<void *> & ptrs, ggml_backend_buffer_t & buf);
+    // ring_borrow (before each large-batch graph that uploads into the ring): the cache slots under the ring ranges are
+    // emptied (host bookkeeping only, the next fills take them first); returns the number of experts evicted
+    size_t ring_borrow();
+
+    // AMB_ELASTIC_COMPUTE (default off): the banks lie on CUDA virtual memory and can borrow the mappings ("spans") of a
+    // compute buffer as extra slots at their tails, see llama-moe-cache.cpp
+    bool   elastic() const;             // elastic banks, allocated (not the --fit pass)
+    size_t elastic_granularity() const; // chunk size of the elastic memory
+    // the buffer type whose buffers can be lent: fully mapped elastic buffers in spans of span_bytes (nullptr if none)
+    ggml_backend_buffer_type_t elastic_compute_buft(ggml_backend_buffer_type_t plain, size_t span_bytes) const;
+    // the spans of buf whose head chunk is at or above first_chunk: their bytes (lendable), or lend them (synchronizes
+    // the device, zero filled at the bank tails, their slots become active), returns the bytes lent
+    size_t elastic_lendable(ggml_backend_buffer_t buf, size_t first_chunk) const;
+    size_t elastic_lend(ggml_backend_buffer_t buf, size_t first_chunk);
+    // every lent span back to the buffer it came from: synchronizes the device, parks the slots on them (the experts in
+    // them are dropped), maps them back zero filled; returns the experts dropped
+    size_t elastic_take();
+    size_t elastic_lent() const; // bytes lent now
+    std::string elastic_describe() const;
 
 private:
     struct impl;

@@ -38,6 +38,14 @@ GGML_BACKEND_API void ggml_backend_cuda_get_device_description(int device, char 
 GGML_BACKEND_API void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * total);
 
 GGML_BACKEND_API bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size);
+
+// AMB_MOE_BATCH_COPY: one batched host-to-device copy on the backend's compute stream (no synchronization); false if
+// unavailable. Also reachable as the proc address "ggml_backend_cuda_memcpy_batch_async" of the CUDA backend registry.
+GGML_BACKEND_API bool ggml_backend_cuda_memcpy_batch_async(ggml_backend_t backend, void ** dsts, const void ** srcs, const size_t * sizes, size_t count);
+
+// AMB_PF_OVERLAP: non-blocking test whether a CUDA backend event has completed (cudaEventQuery);
+// also reachable as the proc address "ggml_backend_cuda_event_query" of the CUDA backend registry
+GGML_BACKEND_API bool ggml_backend_cuda_event_query(ggml_backend_event_t event);
 GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);

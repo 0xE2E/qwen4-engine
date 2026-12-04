@@ -217,10 +217,19 @@ bool ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(const int cc, const ggml_
     // the dense kernel handles up to 64/ncols2 queries per K/V pass, the single-query gather has to beat that
     const int64_t n_gather = (ncols1 == 1 ? std::min<int64_t>(Q->ne[1], 64/ncols2) : ncols1) * (int64_t) n_kv_max;
 
+    // AMB_FA_SPARSE_MIN_KV=N (default unset: the rule below): use the sparse gather from N K/V rows on, instead of from twice
+    // the worst-case gather (the union of a tile's selections is usually far below ncols1 x n_kv_max)
+    static const int64_t amb_sparse_min_kv = [] {
+        const char * v = getenv("AMB_FA_SPARSE_MIN_KV");
+        return v != nullptr && *v != '\0' ? (int64_t) atoll(v) : (int64_t) -1;
+    }();
+    // a virtual top-k mask (AMB_QSA_DIRECT) can only be read by the sparse gather, whatever the size
+    const bool size_ok = ggml_top_k_mask_is_virtual(mask) ? true : amb_sparse_min_kv >= 0 ? K->ne[1] >= amb_sparse_min_kv :
+        K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+
     return ((GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc)) || amd_mfma_available(cc)) && dst->src[5] == nullptr &&
         mask != nullptr && n_kv_max > 0 && max_bias == 0.0f && logit_softcap == 0.0f &&
-        mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
-        K->ne[1] >= std::max<int64_t>(4096, GGML_CUDA_CC_IS_NVIDIA(cc) ? 2*n_gather : 2LL*n_kv_max);
+        mask->ne[0] == K->ne[1] && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 && size_ok;
 #endif // !defined(GGML_USE_MUSA)
 }
 

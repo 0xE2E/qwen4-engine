@@ -94,6 +94,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
+#include <chrono>
+#include <unordered_set>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -1037,10 +1040,31 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 // cuda buffer
 
+// AMB_ELASTIC_COMPUTE (default off): an elastic buffer is a reserved virtual address range whose granularity-sized
+// chunks are mapped (to physical memory of their own) or unmapped (no memory). A mapping covers span[i] chunks from its
+// head chunk i (one physical handle). Mappings move between elastic buffers of one device by unmap + map of the same
+// handle (ggml_backend_cuda_elastic_move_spans), so the memory in use never changes. The buffer uses the plain CUDA
+// buffer interface (everything that accepts a CUDA buffer accepts it); only the free and clear paths look at this state.
+struct ggml_cuda_elastic_mem {
+    int    device          = -1;
+    int    physical_device = -1;
+    size_t gran            = 0;
+#if defined(GGML_USE_VMM)
+    CUdeviceptr base = 0;
+    size_t va_size   = 0;
+    std::vector<CUmemGenericAllocationHandle> handle; // [n_chunks], valid at the head of a mapping
+#endif
+    std::vector<uint8_t>  mapped; // [n_chunks]
+    std::vector<uint32_t> span;   // [n_chunks] chunks of the mapping whose head is this chunk, 0 elsewhere
+};
+
+static void ggml_cuda_elastic_mem_free(ggml_cuda_elastic_mem * m);
+
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
     std::string name;
+    ggml_cuda_elastic_mem * elastic = nullptr; // AMB_ELASTIC_COMPUTE: set for elastic buffers, dev_ptr is the VA base
 
     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
         device(device), dev_ptr(dev_ptr),
@@ -1048,6 +1072,10 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
+        if (elastic != nullptr) {
+            ggml_cuda_elastic_mem_free(elastic);
+            return;
+        }
         CUDA_CHECK(cudaFree(dev_ptr));
     }
 };
@@ -1259,6 +1287,24 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (ctx->elastic != nullptr) {
+        // AMB_ELASTIC_COMPUTE: only the mapped chunks exist (a chunk is zero filled whenever it is mapped)
+        const ggml_cuda_elastic_mem * m = ctx->elastic;
+        const size_t n = m->mapped.size();
+        for (size_t i = 0; i < n; ) {
+            size_t j = i;
+            while (j < n && m->mapped[j]) {
+                ++j;
+            }
+            const size_t end = std::min(j*m->gran, buffer->size);
+            if (end > i*m->gran) {
+                CUDA_CHECK(cudaMemsetAsync((char *) ctx->dev_ptr + i*m->gran, value, end - i*m->gran, cudaStreamPerThread));
+            }
+            i = j + 1;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1375,6 +1421,382 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     }
 
     return &ggml_backend_cuda_buffer_types[device];
+}
+
+//
+// AMB_ELASTIC_COMPUTE: elastic buffers, see ggml_cuda_elastic_mem. Reached through the proc addresses of the CUDA
+// backend registry (ggml_backend_cuda_elastic_*), used by the MoE cache (src/llama-moe-cache.cpp)
+//
+
+static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size);
+static ggml_backend_buffer_t ggml_backend_cuda_elastic_span_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size);
+
+static bool ggml_backend_buft_is_cuda_elastic(ggml_backend_buffer_type_t buft) {
+    return buft != nullptr && (buft->iface.alloc_buffer == ggml_backend_cuda_elastic_buffer_type_alloc_buffer ||
+                               buft->iface.alloc_buffer == ggml_backend_cuda_elastic_span_buffer_type_alloc_buffer);
+}
+
+// a buffer type the CUDA backend of `device` reads and writes directly: the plain one or an elastic one of that device
+static bool ggml_backend_cuda_buft_is_device(ggml_backend_buffer_type_t buft, int device) {
+    return buft == ggml_backend_cuda_buffer_type(device) ||
+        (ggml_backend_buft_is_cuda_elastic(buft) && ((ggml_backend_cuda_buffer_type_context *) buft->context)->device == device);
+}
+
+static ggml_cuda_elastic_mem * ggml_backend_cuda_buffer_elastic(ggml_backend_buffer_t buffer) {
+    if (buffer == nullptr || !ggml_backend_buffer_is_cuda(buffer)) {
+        return nullptr;
+    }
+    return ((ggml_backend_cuda_buffer_context *) buffer->context)->elastic;
+}
+
+#if defined(GGML_USE_VMM)
+static bool ggml_cuda_elastic_set_access(const ggml_cuda_elastic_mem * m, size_t c0, size_t n) {
+    CUmemAccessDesc access = {};
+    access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    access.location.id   = m->physical_device;
+    access.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    // on WDDM, cuMemSetAccess of a large range right after a buffer was released can fail transiently (seen on the
+    // sibling engine: CUDA_ERROR_NOT_READY near the VRAM limit): synchronize, wait, retry
+    CUresult err = CUDA_SUCCESS;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        err = cuMemSetAccess(m->base + c0*m->gran, n*m->gran, &access, 1);
+        if (err == CUDA_SUCCESS) {
+            if (attempt > 0) {
+                GGML_LOG_WARN("%s: cuMemSetAccess of %.2f MiB succeeded after %d retries\n", __func__, n*m->gran/1024.0/1024.0, attempt);
+            }
+            return true;
+        }
+        const char * s = nullptr;
+        cuGetErrorString(err, &s);
+        GGML_LOG_WARN("%s: cuMemSetAccess of %.2f MiB failed (%s), attempt %d of 8\n", __func__, n*m->gran/1024.0/1024.0, s ? s : "?", attempt + 1);
+        cuCtxSynchronize();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5*(attempt + 1)));
+    }
+    GGML_LOG_ERROR("%s: cuMemSetAccess failed\n", __func__);
+    return false;
+}
+
+// one physical allocation of k chunks mapped at the chunks [i, i + k)
+static bool ggml_cuda_elastic_create_map(ggml_cuda_elastic_mem * m, size_t i, size_t k) {
+    CUmemAllocationProp prop = {};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id   = m->physical_device;
+    CUmemGenericAllocationHandle h;
+    if (cuMemCreate(&h, k*m->gran, &prop, 0) != CUDA_SUCCESS) {
+        return false;
+    }
+    if (cuMemMap(m->base + i*m->gran, k*m->gran, 0, h, 0) != CUDA_SUCCESS) {
+        cuMemRelease(h);
+        return false;
+    }
+    m->handle[i] = h;
+    for (size_t j = 0; j < k; ++j) {
+        m->mapped[i + j] = 1;
+        m->span[i + j]   = 0;
+    }
+    m->span[i] = (uint32_t) k;
+    return true;
+}
+#endif
+
+static void ggml_cuda_elastic_mem_free(ggml_cuda_elastic_mem * m) {
+#if defined(GGML_USE_VMM)
+    if (m->base != 0) {
+        ggml_cuda_set_device(m->device);
+        // nothing may still use the memory, as for cudaFree (which synchronizes implicitly)
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (size_t i = 0; i < m->mapped.size(); ++i) {
+            if (m->mapped[i] && m->span[i] > 0) {
+                CU_CHECK(cuMemUnmap(m->base + i*m->gran, (size_t) m->span[i]*m->gran));
+                CU_CHECK(cuMemRelease(m->handle[i]));
+            }
+        }
+        CU_CHECK(cuMemAddressFree(m->base, m->va_size));
+    }
+#endif
+    delete m;
+}
+
+// span_chunks > 0: every chunk gets physical memory (as cudaMalloc), in mappings of span_chunks chunks from offset 0 and
+// single chunks for the remainder; span_chunks == 0: nothing is mapped (a reserved range, see map_new)
+static ggml_backend_buffer_t ggml_cuda_elastic_alloc(ggml_backend_buffer_type_t buft, size_t size, size_t span_chunks) {
+    const int device = ((ggml_backend_cuda_buffer_type_context *) buft->context)->device;
+    ggml_cuda_set_device(device);
+
+    ggml_cuda_elastic_mem * m = new ggml_cuda_elastic_mem();
+    m->device          = device;
+    m->physical_device = ggml_cuda_info().devices[device].physical_device;
+    m->gran            = ggml_cuda_info().devices[device].vmm_granularity;
+#if defined(GGML_USE_VMM)
+    if (!ggml_cuda_info().devices[device].vmm || m->gran == 0) {
+        GGML_LOG_ERROR("%s: device %d does not support virtual memory management\n", __func__, device);
+        delete m;
+        return nullptr;
+    }
+    if (size > 0) {
+        m->va_size = m->gran*((size + m->gran - 1)/m->gran);
+        if (cuMemAddressReserve(&m->base, m->va_size, m->gran, 0, 0) != CUDA_SUCCESS) {
+            GGML_LOG_ERROR("%s: reserving %.2f MiB of virtual memory failed\n", __func__, m->va_size/1024.0/1024.0);
+            m->base = 0;
+            delete m;
+            return nullptr;
+        }
+        const size_t n = m->va_size/m->gran;
+        m->handle.assign(n, 0);
+        m->mapped.assign(n, 0);
+        m->span.assign(n, 0);
+        if (span_chunks > 0) {
+            for (size_t i = 0; i < n; ) {
+                const size_t k = i + span_chunks <= n ? span_chunks : 1;
+                if (!ggml_cuda_elastic_create_map(m, i, k)) {
+                    GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: chunk %zu of %zu failed\n", __func__, size/1024.0/1024.0, device, i, n);
+                    ggml_cuda_elastic_mem_free(m);
+                    return nullptr;
+                }
+                i += k;
+            }
+            if (!ggml_cuda_elastic_set_access(m, 0, n)) {
+                ggml_cuda_elastic_mem_free(m);
+                return nullptr;
+            }
+        }
+    }
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, (void *) m->base);
+    ctx->elastic = m;
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+#else
+    GGML_UNUSED(size);
+    GGML_UNUSED(span_chunks);
+    GGML_LOG_ERROR("%s: elastic buffers need a build with GGML_USE_VMM\n", __func__);
+    delete m;
+    return nullptr;
+#endif
+}
+
+static size_t g_elastic_span_chunks[GGML_CUDA_MAX_DEVICES] = {};
+
+static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    return ggml_cuda_elastic_alloc(buft, size, 1);
+}
+
+static ggml_backend_buffer_t ggml_backend_cuda_elastic_span_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    const int device = ((ggml_backend_cuda_buffer_type_context *) buft->context)->device;
+    return ggml_cuda_elastic_alloc(buft, size, std::max<size_t>(1, g_elastic_span_chunks[device]));
+}
+
+// the elastic buffer types of a device: same name, alignment and tensor sizes as the plain CUDA buffer type
+// (ggml_backend_buft_is_cuda holds), span = false: single chunks, span = true: the compute buffer type, mappings of
+// g_elastic_span_chunks chunks; nullptr without VMM
+static ggml_backend_buffer_type_t ggml_cuda_elastic_buft(int device, bool span) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (device < 0 || device >= ggml_backend_cuda_get_device_count() ||
+            !ggml_cuda_info().devices[device].vmm || ggml_cuda_info().devices[device].vmm_granularity == 0) {
+        return nullptr;
+    }
+    static ggml_backend_buffer_type types[2][GGML_CUDA_MAX_DEVICES];
+    static bool initialized[2][GGML_CUDA_MAX_DEVICES] = {};
+    if (!initialized[span][device]) {
+        types[span][device] = {
+            /* .iface    = */ {
+                /* .get_name         = */ ggml_backend_cuda_buffer_type_get_name,
+                /* .alloc_buffer     = */ span ? ggml_backend_cuda_elastic_span_buffer_type_alloc_buffer : ggml_backend_cuda_elastic_buffer_type_alloc_buffer,
+                /* .alloc_buffer_n   = */ NULL,
+                /* .get_alignment    = */ ggml_backend_cuda_buffer_type_get_alignment,
+                /* .get_max_size     = */ NULL,
+                /* .get_alloc_size   = */ ggml_backend_cuda_buffer_type_get_alloc_size,
+                /* .get_alloc_size_n = */ NULL,
+                /* .is_host          = */ NULL,
+            },
+            /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), device),
+            /* .context  = */ new ggml_backend_cuda_buffer_type_context{device, GGML_CUDA_NAME + std::to_string(device)},
+        };
+        initialized[span][device] = true;
+    }
+    return &types[span][device];
+}
+
+static int ggml_cuda_elastic_device_of(ggml_backend_buffer_type_t buft) {
+    return buft != nullptr && ggml_backend_buft_is_cuda(buft) ? ((ggml_backend_cuda_buffer_type_context *) buft->context)->device : -1;
+}
+
+// the chunk size of the elastic buffers of the device of a CUDA buffer type, 0 without VMM
+static size_t ggml_backend_cuda_elastic_granularity(ggml_backend_buffer_type_t buft) {
+    const int device = ggml_cuda_elastic_device_of(buft);
+    return ggml_cuda_elastic_buft(device, false) ? ggml_cuda_info().devices[device].vmm_granularity : 0;
+}
+
+// the compute buffer type: fully mapped elastic buffers in mappings of span_bytes (rounded to whole chunks; fixed by
+// the first call for a device)
+static ggml_backend_buffer_type_t ggml_backend_cuda_elastic_span_buffer_type(ggml_backend_buffer_type_t of, size_t span_bytes) {
+    const int device = ggml_cuda_elastic_device_of(of);
+    ggml_backend_buffer_type_t res = ggml_cuda_elastic_buft(device, true);
+    if (res != nullptr && g_elastic_span_chunks[device] == 0) {
+        const size_t gran = ggml_cuda_info().devices[device].vmm_granularity;
+        g_elastic_span_chunks[device] = std::max<size_t>(1, (span_bytes + gran - 1)/gran);
+    }
+    return res;
+}
+
+// an elastic buffer of `size` bytes on the device of `of` with nothing mapped
+static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_reserve(ggml_backend_buffer_type_t of, size_t size) {
+    ggml_backend_buffer_type_t buft = ggml_cuda_elastic_buft(ggml_cuda_elastic_device_of(of), false);
+    return buft ? ggml_cuda_elastic_alloc(buft, size, 0) : nullptr;
+}
+
+static size_t ggml_backend_cuda_elastic_n_chunks(ggml_backend_buffer_t buffer) {
+    const ggml_cuda_elastic_mem * m = ggml_backend_cuda_buffer_elastic(buffer);
+    return m ? m->mapped.size() : 0;
+}
+
+// chunks of the mapping whose head is `chunk`, 0 if the chunk is unmapped or not a head
+static size_t ggml_backend_cuda_elastic_span_of(ggml_backend_buffer_t buffer, size_t chunk) {
+    const ggml_cuda_elastic_mem * m = ggml_backend_cuda_buffer_elastic(buffer);
+    return m != nullptr && chunk < m->mapped.size() && m->mapped[chunk] ? m->span[chunk] : 0;
+}
+
+static void ggml_backend_cuda_elastic_sync(ggml_backend_buffer_t buffer) {
+    const ggml_cuda_elastic_mem * m = ggml_backend_cuda_buffer_elastic(buffer);
+    if (m != nullptr) {
+        ggml_cuda_set_device(m->device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+}
+
+// new physical memory for the unmapped chunks `chunks` (one mapping each), zero filled
+static bool ggml_backend_cuda_elastic_map_new(ggml_backend_buffer_t buffer, const size_t * chunks, size_t n) {
+    ggml_cuda_elastic_mem * m = ggml_backend_cuda_buffer_elastic(buffer);
+    if (m == nullptr) {
+        return false;
+    }
+#if defined(GGML_USE_VMM)
+    ggml_cuda_set_device(m->device);
+    for (size_t i = 0; i < n; ++i) {
+        if (chunks[i] >= m->mapped.size() || m->mapped[chunks[i]] || !ggml_cuda_elastic_create_map(m, chunks[i], 1) ||
+                !ggml_cuda_elastic_set_access(m, chunks[i], 1)) {
+            GGML_LOG_ERROR("%s: mapping chunk %zu failed\n", __func__, chunks[i]);
+            return false;
+        }
+        CUDA_CHECK(cudaMemsetAsync((void *) (m->base + chunks[i]*m->gran), 0, m->gran, cudaStreamPerThread));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    return true;
+#else
+    GGML_UNUSED(chunks);
+    GGML_UNUSED(n);
+    return false;
+#endif
+}
+
+// move n whole mappings: the mapping whose head is src_heads[i] (k chunks) goes to the unmapped chunks
+// [dst_starts[i], dst_starts[i] + k) of dst. Synchronizes the device first (no kernel or copy may still use the memory
+// that changes owner); zero: the moved memory is zero filled at its destination. *n_calls (if given) += driver calls
+static bool ggml_backend_cuda_elastic_move_spans(ggml_backend_buffer_t src, const size_t * src_heads,
+        ggml_backend_buffer_t dst, const size_t * dst_starts, size_t n, bool zero, size_t * n_calls) {
+    ggml_cuda_elastic_mem * ms = ggml_backend_cuda_buffer_elastic(src);
+    ggml_cuda_elastic_mem * md = ggml_backend_cuda_buffer_elastic(dst);
+    if (ms == nullptr || md == nullptr || ms == md || ms->physical_device != md->physical_device || ms->gran != md->gran) {
+        GGML_LOG_ERROR("%s: not two elastic buffers of the same device\n", __func__);
+        return false;
+    }
+#if defined(GGML_USE_VMM)
+    ggml_cuda_set_device(md->device);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    size_t calls = 0;
+    std::vector<std::pair<size_t, size_t>> runs; // destination [start, end) chunks
+    for (size_t i = 0; i < n; ++i) {
+        const size_t cs = src_heads[i];
+        const size_t cd = dst_starts[i];
+        if (cs >= ms->mapped.size() || !ms->mapped[cs] || ms->span[cs] == 0) {
+            GGML_LOG_ERROR("%s: span %zu: source chunk %zu is not the head of a mapping\n", __func__, i, cs);
+            return false;
+        }
+        const size_t k = ms->span[cs];
+        if (cd + k > md->mapped.size()) {
+            GGML_LOG_ERROR("%s: span %zu: destination out of range\n", __func__, i);
+            return false;
+        }
+        for (size_t j = 0; j < k; ++j) {
+            if (md->mapped[cd + j]) {
+                GGML_LOG_ERROR("%s: span %zu: destination chunk %zu already mapped\n", __func__, i, cd + j);
+                return false;
+            }
+        }
+        const CUmemGenericAllocationHandle h = ms->handle[cs];
+        calls++;
+        if (cuMemUnmap(ms->base + cs*ms->gran, k*ms->gran) != CUDA_SUCCESS) {
+            GGML_LOG_ERROR("%s: cuMemUnmap failed at span %zu\n", __func__, i);
+            return false;
+        }
+        for (size_t j = 0; j < k; ++j) {
+            ms->mapped[cs + j] = 0;
+            ms->span[cs + j]   = 0;
+        }
+        calls++;
+        if (cuMemMap(md->base + cd*md->gran, k*md->gran, 0, h, 0) != CUDA_SUCCESS) {
+            GGML_LOG_ERROR("%s: cuMemMap failed at span %zu, putting it back\n", __func__, i);
+            if (cuMemMap(ms->base + cs*ms->gran, k*ms->gran, 0, h, 0) == CUDA_SUCCESS && ggml_cuda_elastic_set_access(ms, cs, k)) {
+                for (size_t j = 0; j < k; ++j) {
+                    ms->mapped[cs + j] = 1;
+                }
+                ms->span[cs] = (uint32_t) k;
+            } else {
+                cuMemRelease(h); // still owned by this process: release it so that its memory is not lost for good
+            }
+            return false;
+        }
+        md->handle[cd] = h;
+        for (size_t j = 0; j < k; ++j) {
+            md->mapped[cd + j] = 1;
+            md->span[cd + j]   = 0;
+        }
+        md->span[cd] = (uint32_t) k;
+        runs.push_back({ cd, cd + k });
+    }
+    // access and zero fill per run of consecutive destination chunks
+    std::sort(runs.begin(), runs.end());
+    for (size_t i = 0; i < runs.size(); ) {
+        size_t j   = i + 1;
+        size_t end = runs[i].second;
+        while (j < runs.size() && runs[j].first == end) {
+            end = runs[j].second;
+            ++j;
+        }
+        calls++;
+        if (!ggml_cuda_elastic_set_access(md, runs[i].first, end - runs[i].first)) {
+            return false;
+        }
+        if (zero) {
+            CUDA_CHECK(cudaMemsetAsync((void *) (md->base + runs[i].first*md->gran), 0, (end - runs[i].first)*md->gran, cudaStreamPerThread));
+        }
+        i = j;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    if (n_calls) {
+        *n_calls += calls;
+    }
+    return true;
+#else
+    GGML_UNUSED(src_heads);
+    GGML_UNUSED(dst_starts);
+    GGML_UNUSED(n);
+    GGML_UNUSED(zero);
+    GGML_UNUSED(n_calls);
+    return false;
+#endif
+}
+
+// AMB_ELASTIC_POISON (debug): synchronous 2D memset of mapped memory of an elastic buffer
+static bool ggml_backend_cuda_elastic_memset2d(ggml_backend_buffer_t buffer, void * ptr, size_t pitch, int value, size_t width, size_t height) {
+    const ggml_cuda_elastic_mem * m = ggml_backend_cuda_buffer_elastic(buffer);
+    if (m == nullptr) {
+        return false;
+    }
+    ggml_cuda_set_device(m->device);
+    CUDA_CHECK(cudaMemset2DAsync(ptr, pitch, value, width, height, cudaStreamPerThread));
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+    return true;
 }
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
@@ -1784,7 +2206,584 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 }
 
+// AMB_H2D_ZC=1 (default off): host-to-device async copies on a backend's compute stream whose source is pinned,
+// device-mapped host memory are done by a copy kernel that reads the host memory directly (zero-copy) instead of
+// cudaMemcpyAsync / cudaMemcpyBatchAsync. On WDDM every DMA H2D on a stream costs ~65 us of fixed latency before the
+// next kernel can start; the kernel has no fixed cost. Same bytes, same stream, same order: the outputs are identical.
+// Not used for: backends that never ran a graph (the private upload/miss backends whose copies overlap compute on
+// their own stream), streams under graph capture, sources that are not pinned and mapped (pageable memory), D2H and
+// synchronous copies. AMB_H2D_ZC_CHECK=1 (debug) also does the DMA copy into a scratch buffer after each zero-copy,
+// compares on the device and aborts on a mismatch (synchronizes the stream every copy).
+//
+// ggml_backend_cuda_memcpy_batch_async is also called for D2H readbacks: a call is taken only when it is H2D, i.e.
+// no destination lies in a registered pinned host range and no source is device or managed memory; any other call
+// goes to the DMA path untouched (counted as skipped_not_h2d). A destination is not otherwise verified to be device
+// memory: the function is documented for host-to-device and device-to-host copies only, and a pageable or
+// unregistered host destination of a D2H copy is caught by its device source.
+//
+// Contract: the destinations of one batch must be disjoint (the threads of the kernel write in no defined order
+// across copies, and cudaMemcpyBatchAsync gives no order between overlapping copies either); AMB_H2D_ZC_CHECK aborts
+// on overlapping destinations. The sources must stay unmodified until the copy has executed on the stream, as for
+// the DMA path (srcAccessOrder Stream). AMB_H2D_ZC_CHECK synchronizes after every copy, so it serialises the host and
+// the stream: it verifies the bytes the kernel wrote but cannot catch a race where the host rewrites a source after
+// the call and before the copy executes.
+//
+// AMB_H2D_ZC_MAX=<bytes> (default 0 = unlimited): a call with more bytes in total keeps the DMA path (too_big).
+// AMB_H2D_ZC_STATS=<n> (default 0): also print a backend's stats line every n calls (the counts since its previous
+// line), since a killed server never reaches the line at backend free.
+// A kernel launch error, or an error already pending before the launch (left in place), falls back to the DMA call.
+// CUDA only: compiled out for HIP and MUSA, where the switch has no effect (one warning when it is set).
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#define AMB_ZC_SUPPORTED
+#endif
+
+#ifdef AMB_ZC_SUPPORTED
+static bool amb_zc_enabled() {
+    static const bool enabled = ggml_cuda_env_flag("AMB_H2D_ZC");
+    return enabled;
+}
+
+static bool amb_zc_check_enabled() {
+    static const bool enabled = amb_zc_enabled() && ggml_cuda_env_flag("AMB_H2D_ZC_CHECK");
+    return enabled;
+}
+
+static uint64_t amb_zc_env_u64(const char * name) {
+    const char * env = getenv(name);
+    return env != nullptr ? (uint64_t) strtoull(env, nullptr, 10) : (uint64_t) 0;
+}
+
+static uint64_t amb_zc_max_bytes() {
+    static const uint64_t n = amb_zc_env_u64("AMB_H2D_ZC_MAX");
+    return n;
+}
+
+// AMB_H2D_ZC_DELAY_US=<n> (debug, default 0): every block of the copy kernel spins n microseconds on %globaltimer
+// before it reads any source byte, so a caller that rewrites a host source before the stream reached the copy
+// shows up as changed output (negative control of the "sources stay unmodified until executed" contract)
+static uint64_t amb_zc_delay_ns() {
+    static const uint64_t n = amb_zc_env_u64("AMB_H2D_ZC_DELAY_US")*1000;
+    return n;
+}
+
+// AMB_H2D_ZC_FAULT=1 (debug, default off, meaningful with AMB_H2D_ZC_DELAY_US): right after a zero-copy launch the
+// host overwrites with 0xA5 every source of the call that is smaller than AMB_ZC_FAULT_MAX bytes and lies in memory
+// allocated by ggml_cuda_host_malloc (the pinned host buffers: MoE staging buffers and pinned graph inputs),
+// simulating a missing wait. Output is deliberately corrupted.
+#define AMB_ZC_FAULT_MAX (64*1024)
+static bool amb_zc_fault_enabled() {
+    static const bool enabled = amb_zc_enabled() && ggml_cuda_env_flag("AMB_H2D_ZC_FAULT");
+    return enabled;
+}
+
+static uint64_t amb_zc_stats_every() {
+    static const uint64_t n = amb_zc_env_u64("AMB_H2D_ZC_STATS");
+    return n;
+}
+
+struct amb_zc_range {
+    uintptr_t base;
+    size_t    size;
+    uintptr_t dev;
+    bool      host_alloc; // allocated by ggml_cuda_host_malloc (writable; AMB_H2D_ZC_FAULT targets only these)
+};
+
+// the registry of pinned ranges is process-wide (pinned memory is); the counters are per backend context
+// (ggml_backend_cuda_context::amb_zc_stats), so the draft and target contexts do not reset each other's counts
+struct amb_zc_state {
+    std::mutex mtx;
+    std::vector<amb_zc_range>     ranges; // pinned allocations made by this backend (cudaMallocHost, cudaHostRegister)
+    std::unordered_set<uintptr_t> neg;    // source pointers found not pinned+mapped (a stale entry only costs a DMA copy)
+    std::unordered_set<uintptr_t> dev;    // source pointers found device/managed memory (a stale entry only costs a DMA copy)
+    std::atomic<bool>     announced{false};
+    std::atomic<bool>     warned_launch{false};
+};
+
+static amb_zc_state & amb_zc() {
+    static amb_zc_state st;
+    return st;
+}
+
+// called after a successful cudaMallocHost / cudaHostRegister (switch on only); the device pointer of the base is
+// taken once here, so the hot path is a range lookup instead of a cudaPointerGetAttributes per copy
+static void amb_zc_add_range(void * ptr, size_t size, bool host_alloc) {
+    if (!amb_zc_enabled() || ptr == nullptr || size == 0) {
+        return;
+    }
+    void * dev = nullptr;
+    if (cudaHostGetDevicePointer(&dev, ptr, 0) != cudaSuccess || dev == nullptr) {
+        (void) cudaGetLastError();
+        GGML_LOG_WARN("%s: AMB_H2D_ZC: %.2f MiB of pinned memory has no device pointer; copies from it stay DMA\n",
+            __func__, size/1024.0/1024.0);
+        return;
+    }
+    amb_zc_state & st = amb_zc();
+    std::lock_guard<std::mutex> lock(st.mtx);
+    st.ranges.push_back({(uintptr_t) ptr, size, (uintptr_t) dev, host_alloc});
+    st.neg.clear();
+    st.dev.clear();
+}
+
+// called before cudaFreeHost / cudaHostUnregister of an allocation (switch on only)
+static void amb_zc_remove_range(void * ptr) {
+    if (!amb_zc_enabled() || ptr == nullptr) {
+        return;
+    }
+    amb_zc_state & st = amb_zc();
+    std::lock_guard<std::mutex> lock(st.mtx);
+    for (size_t i = 0; i < st.ranges.size(); ++i) {
+        if (st.ranges[i].base == (uintptr_t) ptr) {
+            st.ranges.erase(st.ranges.begin() + i);
+            break;
+        }
+    }
+    st.neg.clear();
+    st.dev.clear();
+}
+
+enum amb_zc_src_kind {
+    AMB_ZC_SRC_MAPPED,     // pinned, mapped, [src, src + size) inside one allocation
+    AMB_ZC_SRC_NOT_PINNED, // pageable, unknown, or not wholly inside one pinned allocation
+    AMB_ZC_SRC_DEVICE,     // device or managed memory: the call is not H2D
+};
+
+// runtime query for a source outside the registry; the whole [src, src + size) must lie inside one pinned, mapped
+// allocation (accepting on the start address alone could read past the allocation)
+static amb_zc_src_kind amb_zc_query(const void * src, size_t size, const void ** dev_out) {
+    cudaPointerAttributes attr = {};
+    if (cudaPointerGetAttributes(&attr, src) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return AMB_ZC_SRC_NOT_PINNED;
+    }
+    if (attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged) {
+        return AMB_ZC_SRC_DEVICE;
+    }
+    if (attr.type != cudaMemoryTypeHost || attr.devicePointer == nullptr) {
+        return AMB_ZC_SRC_NOT_PINNED;
+    }
+#if !defined(GGML_CUDA_NO_VMM)
+    // the driver API is linked (VMM): the allocation's own range
+    CUdeviceptr start = 0;
+    size_t      range = 0;
+    if (cuPointerGetAttribute(&start, CU_POINTER_ATTRIBUTE_RANGE_START_ADDR, (CUdeviceptr) (uintptr_t) src) != CUDA_SUCCESS ||
+        cuPointerGetAttribute(&range, CU_POINTER_ATTRIBUTE_RANGE_SIZE,       (CUdeviceptr) (uintptr_t) src) != CUDA_SUCCESS) {
+        return AMB_ZC_SRC_NOT_PINNED;
+    }
+    if ((uintptr_t) src < (uintptr_t) start || (uintptr_t) src + size > (uintptr_t) start + range) {
+        return AMB_ZC_SRC_NOT_PINNED;
+    }
+#else
+    // runtime API only: the last byte must be pinned host memory mapped at the same offset
+    if (size > 1) {
+        cudaPointerAttributes last = {};
+        if (cudaPointerGetAttributes(&last, (const char *) src + (size - 1)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return AMB_ZC_SRC_NOT_PINNED;
+        }
+        if (last.type != cudaMemoryTypeHost ||
+            (const char *) last.devicePointer != (const char *) attr.devicePointer + (size - 1)) {
+            return AMB_ZC_SRC_NOT_PINNED;
+        }
+    }
+#endif // !defined(GGML_CUDA_NO_VMM)
+    *dev_out = attr.devicePointer;
+    return AMB_ZC_SRC_MAPPED;
+}
+
+enum amb_zc_batch_kind {
+    AMB_ZC_BATCH_OK,         // every non-empty source resolved (dev_srcs filled)
+    AMB_ZC_BATCH_NOT_PINNED, // H2D, but some source is not pinned and mapped
+    AMB_ZC_BATCH_NOT_H2D,    // a destination is pinned host memory or a source is device memory
+};
+
+// classifies a call. The not-pinned cache is written only for a call that is H2D.
+static amb_zc_batch_kind amb_zc_resolve_batch(void * const * dsts, const void * const * srcs, const size_t * sizes, size_t count,
+                                              std::vector<const void *> & dev_srcs) {
+    amb_zc_state & st = amb_zc();
+    static thread_local std::vector<size_t>    pending;
+    static thread_local std::vector<uintptr_t> new_neg;
+    pending.clear();
+    new_neg.clear();
+    dev_srcs.assign(count, nullptr);
+    bool not_pinned = false;
+    {
+        std::lock_guard<std::mutex> lock(st.mtx);
+        for (size_t k = 0; k < count; ++k) {
+            if (sizes[k] == 0) {
+                dev_srcs[k] = srcs[k];
+                continue;
+            }
+            const uintptr_t d = (uintptr_t) dsts[k];
+            const uintptr_t p = (uintptr_t) srcs[k];
+            bool found = false;
+            for (const amb_zc_range & r : st.ranges) {
+                if (d >= r.base && d < r.base + r.size) {
+                    return AMB_ZC_BATCH_NOT_H2D; // destination in pinned host memory: a readback
+                }
+                if (!found && p >= r.base && p + sizes[k] <= r.base + r.size) {
+                    dev_srcs[k] = (const void *) (r.dev + (p - r.base));
+                    found = true;
+                }
+            }
+            if (found) {
+                continue;
+            }
+            if (st.dev.count(p) != 0) {
+                return AMB_ZC_BATCH_NOT_H2D;
+            }
+            if (st.neg.count(p) != 0) {
+                not_pinned = true; // keep going: a later copy may show the call is not H2D
+                continue;
+            }
+            pending.push_back(k);
+        }
+    }
+    // pinned memory not allocated through this backend (or not yet seen): ask the runtime, not cached when positive
+    for (size_t k : pending) {
+        const void * dev = nullptr;
+        const amb_zc_src_kind kind = amb_zc_query(srcs[k], sizes[k], &dev);
+        if (kind == AMB_ZC_SRC_MAPPED) {
+            dev_srcs[k] = dev;
+        } else if (kind == AMB_ZC_SRC_DEVICE) {
+            std::lock_guard<std::mutex> lock(st.mtx);
+            if (st.dev.size() > 65536) {
+                st.dev.clear();
+            }
+            st.dev.insert((uintptr_t) srcs[k]);
+            return AMB_ZC_BATCH_NOT_H2D;
+        } else {
+            new_neg.push_back((uintptr_t) srcs[k]);
+            not_pinned = true;
+        }
+    }
+    if (!new_neg.empty()) {
+        std::lock_guard<std::mutex> lock(st.mtx);
+        if (st.neg.size() > 65536) {
+            st.neg.clear();
+        }
+        st.neg.insert(new_neg.begin(), new_neg.end());
+    }
+    return not_pinned ? AMB_ZC_BATCH_NOT_PINNED : AMB_ZC_BATCH_OK;
+}
+
+#define AMB_ZC_MAX_COPIES 64
+
+struct amb_zc_desc {
+    char       * dst;
+    const char * src; // device-accessible address of the pinned host source
+    size_t       size;
+};
+
+struct amb_zc_batch {
+    int         n;
+    amb_zc_desc d[AMB_ZC_MAX_COPIES];
+};
+
+// every thread of the grid takes part in every copy (grid-stride), copies in order; 16-byte loads when source,
+// destination and size are 16-aligned, else 4-byte or byte loads for that copy
+template <bool delay>
+static __global__ void amb_zc_copy_kernel(const amb_zc_batch b, const uint64_t delay_ns) {
+    if constexpr (delay) {
+        // AMB_H2D_ZC_DELAY_US: no source byte is read before the delay has passed in this block
+        if (threadIdx.x == 0) {
+            uint64_t t0, t;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+            do {
+                asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+            } while (t - t0 < delay_ns);
+        }
+        __syncthreads();
+    } else {
+        GGML_UNUSED(delay_ns);
+    }
+    const size_t tid = (size_t) blockIdx.x*blockDim.x + threadIdx.x;
+    const size_t nth = (size_t) gridDim.x*blockDim.x;
+    for (int k = 0; k < b.n; ++k) {
+        char       * d = b.d[k].dst;
+        const char * s = b.d[k].src;
+        const size_t n = b.d[k].size;
+        const uintptr_t al = (uintptr_t) d | (uintptr_t) s | (uintptr_t) n;
+        if ((al & 15) == 0) {
+            const int4 * s4 = (const int4 *) s;
+            int4       * d4 = (int4 *) d;
+            for (size_t i = tid; i < n/16; i += nth) {
+                d4[i] = s4[i];
+            }
+        } else if ((al & 3) == 0) {
+            const int * s1 = (const int *) s;
+            int       * d1 = (int *) d;
+            for (size_t i = tid; i < n/4; i += nth) {
+                d1[i] = s1[i];
+            }
+        } else {
+            for (size_t i = tid; i < n; i += nth) {
+                d[i] = s[i];
+            }
+        }
+    }
+}
+
+static __global__ void amb_zc_cmp_kernel(const char * a, const char * b, size_t n, int * flag) {
+    for (size_t i = (size_t) blockIdx.x*blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x*blockDim.x) {
+        if (a[i] != b[i]) {
+            *flag = 1;
+        }
+    }
+}
+
+// true (and counted) if the stream is under graph capture or its capture state cannot be read: the call keeps DMA
+static bool amb_zc_stream_capturing(ggml_backend_cuda_context * ctx, cudaStream_t stream) {
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cs) != cudaSuccess) {
+        (void) cudaGetLastError();
+        ctx->amb_zc_stats.fb_capturing++;
+        return true;
+    }
+    if (cs != cudaStreamCaptureStatusNone) {
+        ctx->amb_zc_stats.fb_capturing++;
+        return true;
+    }
+    return false;
+}
+
+// AMB_H2D_ZC_CHECK: the destinations of one call must not overlap
+static void amb_zc_check_disjoint(void * const * dsts, const size_t * sizes, size_t count) {
+    std::vector<std::pair<uintptr_t, size_t>> r;
+    r.reserve(count);
+    for (size_t k = 0; k < count; ++k) {
+        if (sizes[k] > 0) {
+            r.emplace_back((uintptr_t) dsts[k], sizes[k]);
+        }
+    }
+    std::sort(r.begin(), r.end());
+    for (size_t k = 1; k < r.size(); ++k) {
+        if (r[k - 1].first + r[k - 1].second > r[k].first) {
+            GGML_ABORT("AMB_H2D_ZC_CHECK: destinations of one copy batch overlap: [%p, +%zu) and [%p, +%zu)",
+                (void *) r[k - 1].first, r[k - 1].second, (void *) r[k].first, r[k].second);
+        }
+    }
+}
+
+// AMB_H2D_ZC_CHECK: DMA the same bytes into a scratch buffer and compare with what the kernel wrote
+static void amb_zc_check(ggml_backend_cuda_context * ctx, cudaStream_t stream, void * dst, const void * host_src, size_t size) {
+    if (ctx->amb_zc_scratch_len < size) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (ctx->amb_zc_scratch != nullptr) {
+            CUDA_CHECK(cudaFree(ctx->amb_zc_scratch));
+        }
+        CUDA_CHECK(cudaMalloc(&ctx->amb_zc_scratch, size));
+        ctx->amb_zc_scratch_len = size;
+    }
+    if (ctx->amb_zc_flag == nullptr) {
+        CUDA_CHECK(cudaMalloc((void **) &ctx->amb_zc_flag, sizeof(int)));
+    }
+    CUDA_CHECK(cudaMemsetAsync(ctx->amb_zc_flag, 0, sizeof(int), stream));
+    CUDA_CHECK(cudaMemcpyAsync(ctx->amb_zc_scratch, host_src, size, cudaMemcpyHostToDevice, stream));
+    const int blocks = (int) std::min<size_t>(160, std::max<size_t>(1, (size + 255)/256));
+    amb_zc_cmp_kernel<<<blocks, 256, 0, stream>>>((const char *) dst, (const char *) ctx->amb_zc_scratch, size, ctx->amb_zc_flag);
+    CUDA_CHECK(cudaGetLastError());
+    int h = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&h, ctx->amb_zc_flag, sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (h != 0) {
+        GGML_ABORT("AMB_H2D_ZC_CHECK: zero-copy H2D of %zu bytes (dst %p, src %p) differs from the DMA copy", size, dst, host_src);
+    }
+    ctx->amb_zc_stats.checked++;
+}
+
+// AMB_H2D_ZC_FAULT: overwrite the small host-allocated pinned sources of a call that was just launched
+static void amb_zc_fault(const void * const * srcs, const size_t * sizes, size_t count) {
+    static std::atomic<bool> warned{false};
+    if (!warned.exchange(true)) {
+        GGML_LOG_WARN("AMB_H2D_ZC_FAULT=1: zero-copy sources below %d bytes in pinned host buffers are overwritten with 0xA5 after "
+            "each launch (delay %llu us): OUTPUT IS DELIBERATELY CORRUPTED (debug negative control)\n",
+            AMB_ZC_FAULT_MAX, (unsigned long long) (amb_zc_delay_ns()/1000));
+    }
+    amb_zc_state & st = amb_zc();
+    std::lock_guard<std::mutex> lock(st.mtx);
+    for (size_t k = 0; k < count; ++k) {
+        if (sizes[k] == 0 || sizes[k] >= AMB_ZC_FAULT_MAX) {
+            continue;
+        }
+        const uintptr_t p = (uintptr_t) srcs[k];
+        for (const amb_zc_range & r : st.ranges) {
+            if (r.host_alloc && p >= r.base && p + sizes[k] <= r.base + r.size) {
+                memset((void *) srcs[k], 0xA5, sizes[k]);
+                break;
+            }
+        }
+    }
+}
+
+// one line with a backend's counts since its previous line (nothing printed when the switch is off or idle)
+static void amb_zc_report(ggml_backend_cuda_context * ctx, const char * when) {
+    if (!amb_zc_enabled()) {
+        return;
+    }
+    ggml_cuda_amb_zc_stats & s = ctx->amb_zc_stats;
+    const uint64_t calls  = s.calls.exchange(0), copies = s.copies.exchange(0), bytes = s.bytes.exchange(0);
+    const uint64_t narrow = s.narrow.exchange(0), checked = s.checked.exchange(0);
+    const uint64_t fnp = s.fb_not_pinned.exchange(0), fcap = s.fb_capturing.exchange(0), fnc = s.fb_not_compute.exchange(0);
+    const uint64_t ftb = s.fb_too_big.exchange(0), fpe = s.fb_pending_err.exchange(0), fle = s.fb_launch_err.exchange(0);
+    const uint64_t skp = s.skipped_not_h2d.exchange(0);
+    if (calls + fnp + fcap + fnc + ftb + fpe + fle + skp == 0) {
+        return;
+    }
+    GGML_LOG_INFO("amb_h2d_zc: %s: ctx = %p, dev = %d, zc_calls = %llu, copies = %llu, MiB = %.2f, not_16_aligned = %llu, "
+        "fallbacks: not_pinned = %llu, capturing = %llu, not_compute_stream = %llu, too_big = %llu, pending_err = %llu, "
+        "launch_err = %llu, skipped_not_h2d = %llu, checked = %llu\n",
+        when, (const void *) ctx, ctx->device,
+        (unsigned long long) calls, (unsigned long long) copies, bytes/1024.0/1024.0, (unsigned long long) narrow,
+        (unsigned long long) fnp, (unsigned long long) fcap, (unsigned long long) fnc, (unsigned long long) ftb,
+        (unsigned long long) fpe, (unsigned long long) fle, (unsigned long long) skp, (unsigned long long) checked);
+}
+
+// performs the count copies (host srcs -> device dsts) on the compute stream by copy kernels; false if the call does
+// not qualify or a launch failed, then the caller issues its DMA call unchanged (re-doing any copy already issued,
+// which writes the same bytes in stream order)
+static bool amb_zc_copy_impl(ggml_backend_cuda_context * ctx, void * const * dsts, const void * const * srcs, const size_t * sizes, size_t count) {
+    ggml_cuda_amb_zc_stats & cs = ctx->amb_zc_stats;
+    if (!ctx->amb_zc_compute.load(std::memory_order_relaxed)) {
+        cs.fb_not_compute++;
+        return false;
+    }
+    static thread_local std::vector<const void *> dev_srcs;
+    const amb_zc_batch_kind bk = amb_zc_resolve_batch(dsts, srcs, sizes, count, dev_srcs);
+    if (bk == AMB_ZC_BATCH_NOT_H2D) {
+        cs.skipped_not_h2d++;
+        return false;
+    }
+    if (bk == AMB_ZC_BATCH_NOT_PINNED) {
+        cs.fb_not_pinned++;
+        return false;
+    }
+    size_t total = 0;
+    for (size_t k = 0; k < count; ++k) {
+        total += sizes[k];
+    }
+    const uint64_t max_bytes = amb_zc_max_bytes();
+    if (max_bytes > 0 && total > max_bytes) {
+        cs.fb_too_big++;
+        return false;
+    }
+    cudaStream_t stream = ctx->stream();
+    if (amb_zc_stream_capturing(ctx, stream)) {
+        return false;
+    }
+    if (cudaPeekAtLastError() != cudaSuccess) {
+        // an error of earlier work is pending: leave it to its owner and keep the old path
+        cs.fb_pending_err++;
+        return false;
+    }
+    if (amb_zc_check_enabled()) {
+        amb_zc_check_disjoint(dsts, sizes, count);
+    }
+    amb_zc_state & st = amb_zc();
+    if (!st.announced.exchange(true)) {
+        GGML_LOG_INFO("AMB_H2D_ZC=1: compute-stream H2D from pinned host memory by copy kernel%s\n",
+            amb_zc_check_enabled() ? " (AMB_H2D_ZC_CHECK=1: each copy verified against a DMA copy)" : "");
+    }
+    amb_zc_batch b;
+    uint64_t narrow = 0;
+    for (size_t k0 = 0; k0 < count; k0 += AMB_ZC_MAX_COPIES) {
+        const size_t nk = std::min<size_t>(AMB_ZC_MAX_COPIES, count - k0);
+        b.n = 0;
+        size_t max_size = 0;
+        for (size_t k = k0; k < k0 + nk; ++k) {
+            if (sizes[k] == 0) {
+                continue;
+            }
+            b.d[b.n++] = {(char *) dsts[k], (const char *) dev_srcs[k], sizes[k]};
+            max_size = std::max(max_size, sizes[k]);
+            if ((((uintptr_t) dsts[k]) | ((uintptr_t) dev_srcs[k]) | sizes[k]) & 15) {
+                narrow++;
+            }
+        }
+        if (b.n == 0) {
+            continue;
+        }
+        const int blocks = (int) std::min<size_t>(160, std::max<size_t>(1, (max_size + 16*256 - 1)/(16*256)));
+        const uint64_t delay_ns = amb_zc_delay_ns();
+        if (delay_ns == 0) {
+            amb_zc_copy_kernel<false><<<blocks, 256, 0, stream>>>(b, 0);
+        } else {
+            amb_zc_copy_kernel<true><<<blocks, 256, 0, stream>>>(b, delay_ns);
+        }
+        const cudaError_t le = cudaGetLastError(); // no error was pending, so this is the launch's own
+        if (le != cudaSuccess) {
+            cs.fb_launch_err++;
+            if (!st.warned_launch.exchange(true)) {
+                GGML_LOG_WARN("%s: AMB_H2D_ZC: copy kernel launch failed (%s); the call takes the DMA path\n",
+                    __func__, cudaGetErrorString(le));
+            }
+            return false;
+        }
+    }
+    if (amb_zc_fault_enabled()) {
+        amb_zc_fault(srcs, sizes, count);
+    }
+    cs.calls++;
+    cs.copies += count;
+    cs.bytes  += total;
+    cs.narrow += narrow;
+    if (amb_zc_check_enabled()) {
+        for (size_t k = 0; k < count; ++k) {
+            if (sizes[k] > 0) {
+                amb_zc_check(ctx, stream, dsts[k], srcs[k], sizes[k]);
+            }
+        }
+    }
+    return true;
+}
+
+static bool amb_zc_copy(ggml_backend_cuda_context * ctx, void * const * dsts, const void * const * srcs, const size_t * sizes, size_t count) {
+    const bool done = amb_zc_copy_impl(ctx, dsts, srcs, sizes, count);
+    const uint64_t every = amb_zc_stats_every();
+    if (every > 0 && (ctx->amb_zc_stats.attempts.fetch_add(1, std::memory_order_relaxed) + 1) % every == 0) {
+        amb_zc_report(ctx, "periodic");
+    }
+    return done;
+}
+#else
+// HIP / MUSA: no zero-copy path (the runtime calls it needs have no mapping in vendors/hip.h and musa.h)
+static bool amb_zc_enabled() {
+    static const bool warned = [] {
+        if (ggml_cuda_env_flag("AMB_H2D_ZC")) {
+            GGML_LOG_WARN("AMB_H2D_ZC is supported on CUDA only; ignored on this backend\n");
+        }
+        return true;
+    }();
+    GGML_UNUSED(warned);
+    return false;
+}
+
+static void amb_zc_add_range(void * ptr, size_t size, bool host_alloc) {
+    GGML_UNUSED(ptr);
+    GGML_UNUSED(size);
+    GGML_UNUSED(host_alloc);
+}
+
+static void amb_zc_remove_range(void * ptr) {
+    GGML_UNUSED(ptr);
+}
+
+static bool amb_zc_copy(ggml_backend_cuda_context * ctx, void * const * dsts, const void * const * srcs, const size_t * sizes, size_t count) {
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dsts);
+    GGML_UNUSED(srcs);
+    GGML_UNUSED(sizes);
+    GGML_UNUSED(count);
+    return false;
+}
+
+static void amb_zc_report(ggml_backend_cuda_context * ctx, const char * when) {
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(when);
+}
+#endif // AMB_ZC_SUPPORTED
+
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    amb_zc_remove_range(buffer->context); // AMB_H2D_ZC: no-op when off
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
@@ -1802,6 +2801,8 @@ static void * ggml_cuda_host_malloc(size_t size) {
                            size / 1024.0 / 1024.0, cudaGetErrorString(err));
         return nullptr;
     }
+
+    amb_zc_add_range(ptr, size, true); // AMB_H2D_ZC: no-op when off
 
     return ptr;
 }
@@ -3104,6 +4105,15 @@ static const char * ggml_backend_cuda_get_name(ggml_backend_t backend) {
 static void ggml_backend_cuda_free(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
+    // AMB_H2D_ZC: this backend's stats line (nothing when off or idle) and the AMB_H2D_ZC_CHECK scratch buffers
+    amb_zc_report(cuda_ctx, "at backend free");
+    if (cuda_ctx->amb_zc_scratch != nullptr || cuda_ctx->amb_zc_flag != nullptr) {
+        ggml_cuda_set_device(cuda_ctx->device);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaFree(cuda_ctx->amb_zc_scratch));
+        CUDA_CHECK(cudaFree(cuda_ctx->amb_zc_flag));
+    }
+
     delete cuda_ctx;
     delete backend;
 }
@@ -3112,16 +4122,20 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_backend_cuda_buft_is_device(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
-    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    void * dst = (char *) tensor->data + offset;
+    // AMB_H2D_ZC: by the copy kernel when the stream and the source qualify, else the DMA copy as before
+    if (!(amb_zc_enabled() && size > 0 && amb_zc_copy(cuda_ctx, &dst, &data, &size, 1))) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+    }
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_backend_cuda_buft_is_device(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -3131,7 +4145,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_backend_cuda_buft_is_device(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
@@ -3142,7 +4156,7 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
-    GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+    GGML_ASSERT(ggml_backend_cuda_buft_is_device(buf->buft, cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
@@ -3621,12 +4635,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // On integrated GPUs (APUs, e.g. RDNA3.5) the scheduler may place a
                 // node's output on the host-visible buffer, which the compute path
                 // handles. Allow that here, mirroring the src-tensor check below.
-                assert(node->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                assert(ggml_backend_cuda_buft_is_device(node->buffer->buft, cuda_ctx->device) ||
                        (integrated && ggml_backend_buft_is_cuda_host(node->buffer->buft)));
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
-                        assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                        assert(ggml_backend_cuda_buft_is_device(node->src[j]->buffer->buft, cuda_ctx->device) ||
                                (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
                     }
                 }
@@ -3701,6 +4715,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, ui
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->amb_zc_compute.store(true, std::memory_order_relaxed); // AMB_H2D_ZC: this backend's stream is a compute stream
 
     ggml_cuda_set_device(cuda_ctx->device);
 
@@ -4109,13 +5124,63 @@ void ggml_backend_cuda_get_device_memory(int device, size_t * free, size_t * tot
     *total /= share_count;
 }
 
+// AMB_MOE_BATCH_COPY / AMB_MOE_BATCH_COPY_BIG (ported from the AMB engine, C8): one cudaMemcpyBatchAsync of host-to-device
+// copies on the compute stream of the backend, no synchronization. srcAccessOrder = Stream: the sources are read in stream
+// order, so they must stay valid until the copies have executed, as for a plain cudaMemcpyAsync from pinned memory (the
+// host expert bank is immutable). Returns false (caller falls back to single copies) where the batch API is unavailable.
+bool ggml_backend_cuda_memcpy_batch_async(ggml_backend_t backend, void ** dsts, const void ** srcs, const size_t * sizes, size_t count) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12080
+    if (backend == nullptr || !ggml_backend_is_cuda(backend) || count == 0) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    // AMB_H2D_ZC: one kernel launch (per 64 copies) instead of the DMA batch when the call is H2D (no pinned host
+    // destination, no device source; readbacks keep the DMA batch untouched) and all sources are pinned and mapped
+    if (amb_zc_enabled() && amb_zc_copy(cuda_ctx, dsts, srcs, sizes, count)) {
+        return true;
+    }
+    cudaMemcpyAttributes attr = {};
+    attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t attr_idx = 0;
+    const cudaError_t err = cudaMemcpyBatchAsync(dsts, const_cast<void **>(srcs), const_cast<size_t *>(sizes), count, &attr, &attr_idx, 1, cuda_ctx->stream());
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(backend, dsts, srcs, sizes, count);
+    return false;
+#endif
+}
+
 bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
     if (!ggml_cuda_register_host_enabled()) {
         return false;
     }
 
 #if CUDART_VERSION >= 11010 || defined(GGML_USE_MUSA) || defined(GGML_USE_HIP)
-    cudaError_t err = cudaHostRegister(buffer, size, cudaHostRegisterPortable | cudaHostRegisterReadOnly);
+    // AMB_H2D_ZC: first tried also mapped, so the copy kernel can read it; if that fails, registered with the
+    // original flags and no zero-copy entry (the flags and the single call are unchanged when the switch is off)
+    const unsigned int flags = cudaHostRegisterPortable | cudaHostRegisterReadOnly;
+    bool zc_mapped = false;
+    cudaError_t err = cudaSuccess;
+#ifdef AMB_ZC_SUPPORTED
+    if (amb_zc_enabled()) {
+        err = cudaHostRegister(buffer, size, flags | cudaHostRegisterMapped);
+        if (err == cudaSuccess) {
+            zc_mapped = true;
+        } else {
+            (void)cudaGetLastError();
+            GGML_LOG_WARN("%s: AMB_H2D_ZC: mapped registration of %.2f MiB failed (%s); registering unmapped, copies from it stay DMA\n",
+                __func__, size / 1024.0 / 1024.0, cudaGetErrorString(err));
+        }
+    }
+#endif // AMB_ZC_SUPPORTED
+    if (!zc_mapped) {
+        err = cudaHostRegister(buffer, size, flags);
+    }
     if (err != cudaSuccess) {
         // clear the error
         (void)cudaGetLastError();
@@ -4123,6 +5188,9 @@ bool ggml_backend_cuda_register_host_buffer(void * buffer, size_t size) {
         GGML_LOG_DEBUG("%s: failed to register %.2f MiB of pinned memory: %s\n", __func__,
                            size / 1024.0 / 1024.0, cudaGetErrorString(err));
         return false;
+    }
+    if (zc_mapped) {
+        amb_zc_add_range(buffer, size, false);
     }
     return true;
 #else
@@ -4137,6 +5205,7 @@ void ggml_backend_cuda_unregister_host_buffer(void * buffer) {
         return;
     }
 
+    amb_zc_remove_range(buffer); // AMB_H2D_ZC: no-op when off
     cudaError_t err = cudaHostUnregister(buffer);
     if (err != cudaSuccess) {
         // clear the error
@@ -5058,8 +6127,29 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+// AMB_PF_OVERLAP (ported from the AMB engine, C9): non-blocking completion test of a CUDA backend event (cudaEventQuery),
+// true if all the work it captured has completed (or it was never recorded); errors other than cudaErrorNotReady are
+// cleared and reported as true
+bool ggml_backend_cuda_event_query(ggml_backend_event_t event) {
+    if (event == nullptr || event->context == nullptr) {
+        return true;
+    }
+    const cudaError_t err = cudaEventQuery((cudaEvent_t) event->context);
+    if (err == cudaSuccess) {
+        return true;
+    }
+    (void) cudaGetLastError();
+    return err != cudaErrorNotReady;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_event_query") == 0) {
+        return (void *)ggml_backend_cuda_event_query;
+    }
+    if (strcmp(name, "ggml_backend_cuda_memcpy_batch_async") == 0) {
+        return (void *)ggml_backend_cuda_memcpy_batch_async;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }
@@ -5085,6 +6175,34 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_diffusion_sample") == 0) {
         return (void *)ggml_cuda_diffusion_sample;
+    }
+    // AMB_ELASTIC_COMPUTE
+    if (strcmp(name, "ggml_backend_cuda_elastic_granularity") == 0) {
+        return (void *)ggml_backend_cuda_elastic_granularity;
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_span_buffer_type") == 0) {
+        return (void *)ggml_backend_cuda_elastic_span_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_buffer_reserve") == 0) {
+        return (void *)ggml_backend_cuda_elastic_buffer_reserve;
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_n_chunks") == 0) {
+        return (void *)ggml_backend_cuda_elastic_n_chunks;
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_span_of") == 0) {
+        return (void *)ggml_backend_cuda_elastic_span_of;
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_sync") == 0) {
+        return (void *)ggml_backend_cuda_elastic_sync;
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_map_new") == 0) {
+        return (void *)ggml_backend_cuda_elastic_map_new;
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_move_spans") == 0) {
+        return (void *)ggml_backend_cuda_elastic_move_spans;
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_memset2d") == 0) {
+        return (void *)ggml_backend_cuda_elastic_memset2d;
     }
     return nullptr;
 }

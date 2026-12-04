@@ -491,6 +491,10 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+
+    // AMB_ELASTIC_COMPUTE, see ggml_gallocr_set_buffer_free_callback
+    ggml_gallocr_buffer_free_callback free_cb;
+    void * free_cb_ud;
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -739,6 +743,16 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             ggml_gallocr_hash_get(galloc, view_src)->n_views += 1;
         }
 
+        // AMB_QSA_DIRECT: the reader of a virtual top-k mask (flash attention) reads the mask's sources 1..4 (picks,
+        // scores, pool cells, tail cells) through it, so they live until the mask itself is released, as a view source does
+        if (ggml_top_k_mask_is_virtual(node)) {
+            for (int j = 1; j <= 4; j++) {
+                if (node->src[j] != NULL) {
+                    ggml_gallocr_hash_get(galloc, node->src[j])->n_views += 1;
+                }
+            }
+        }
+
         if (node->flags & GGML_TENSOR_FLAG_INPUT) {
             ggml_gallocr_allocate_node(galloc, graph->nodes[i], get_node_buffer_id(node_buffer_ids, i));
         }
@@ -801,6 +815,28 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
                 parent->name, p_hn->n_children, p_hn->n_views, p_hn->allocated);
 
             if (p_hn->n_children == 0 && p_hn->n_views == 0) {
+                if (ggml_top_k_mask_is_virtual(parent)) {
+                    // release the sources it kept alive (see the counting pass)
+                    for (int k = 1; k <= 4; k++) {
+                        struct ggml_tensor * ks = parent->src[k];
+                        if (ks == NULL) {
+                            continue;
+                        }
+                        struct hash_node * ks_hn = ggml_gallocr_hash_get(galloc, ks);
+                        ks_hn->n_views -= 1;
+                        if (ks_hn->n_views == 0 && ks_hn->n_children == 0) {
+                            if (ggml_impl_is_view(ks)) {
+                                struct hash_node * vs_hn = ggml_gallocr_hash_get(galloc, ks->view_src);
+                                vs_hn->n_views -= 1;
+                                if (vs_hn->n_views == 0 && vs_hn->n_children == 0 && vs_hn->allocated) {
+                                    ggml_gallocr_free_node(galloc, ks->view_src);
+                                }
+                            } else if (ks_hn->allocated) {
+                                ggml_gallocr_free_node(galloc, ks);
+                            }
+                        }
+                    }
+                }
                 if (ggml_impl_is_view(parent)) {
                     struct ggml_tensor * view_src = parent->view_src;
                     struct hash_node * view_src_hn = ggml_gallocr_hash_get(galloc, view_src);
@@ -930,6 +966,10 @@ static bool ggml_gallocr_reserve_n_impl(
                 }
             }
 #endif
+            // AMB_ELASTIC_COMPUTE: the owner of memory lent from this buffer takes it back before the buffer goes
+            if (galloc->free_cb != NULL && galloc->buffers[i] != NULL) {
+                galloc->free_cb(galloc->free_cb_ud, i);
+            }
             ggml_vbuffer_free(galloc->buffers[i]);
             if (no_alloc) {
                 galloc->buffers[i] = NULL;
@@ -1093,6 +1133,71 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
     }
 
     return true;
+}
+
+// AMB_ELASTIC_COMPUTE
+
+static bool ggml_gallocr_high_water_add(ggml_gallocr_t galloc, int buffer_id, const struct tensor_alloc * ta, size_t * hw) {
+    if (ta->buffer_id < 0 || ta->size_max == 0 || ta->addr.offset == SIZE_MAX) {
+        return true;
+    }
+    if (galloc->buf_tallocs[ta->buffer_id] != galloc->buf_tallocs[buffer_id]) {
+        return true;
+    }
+    if (ta->addr.chunk != 0) {
+        return false;
+    }
+    const size_t end = ta->addr.offset + ta->size_max;
+    if (end > *hw) {
+        *hw = end;
+    }
+    return true;
+}
+
+size_t ggml_gallocr_get_high_water(ggml_gallocr_t galloc, int buffer_id) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    size_t hw = 0;
+    for (int i = 0; i < galloc->n_nodes; i++) {
+        const struct node_alloc * na = &galloc->node_allocs[i];
+        if (!ggml_gallocr_high_water_add(galloc, buffer_id, &na->dst, &hw)) {
+            return SIZE_MAX;
+        }
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            if (!ggml_gallocr_high_water_add(galloc, buffer_id, &na->src[j], &hw)) {
+                return SIZE_MAX;
+            }
+        }
+    }
+    for (int i = 0; i < galloc->n_leafs; i++) {
+        if (!ggml_gallocr_high_water_add(galloc, buffer_id, &galloc->leaf_allocs[i].leaf, &hw)) {
+            return SIZE_MAX;
+        }
+    }
+    return hw;
+}
+
+ggml_backend_buffer_t ggml_gallocr_get_chunk0(ggml_gallocr_t galloc, int buffer_id, int * n_chunks) {
+    GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+    const struct vbuffer * buf = galloc->buffers[buffer_id];
+    int n = 0;
+    while (buf != NULL && n < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[n] != NULL) {
+        n++;
+    }
+    if (n_chunks != NULL) {
+        *n_chunks = n;
+    }
+    return n > 0 ? buf->chunks[0] : NULL;
+}
+
+void ggml_gallocr_invalidate(ggml_gallocr_t galloc) {
+    // ggml_gallocr_needs_realloc compares the node and leaf counts first; the arrays stay allocated
+    galloc->n_nodes = 0;
+    galloc->n_leafs = 0;
+}
+
+void ggml_gallocr_set_buffer_free_callback(ggml_gallocr_t galloc, ggml_gallocr_buffer_free_callback callback, void * user_data) {
+    galloc->free_cb    = callback;
+    galloc->free_cb_ud = user_data;
 }
 
 size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {

@@ -394,8 +394,29 @@ extern "C" {
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
+    // AMB_PF_NOSYNC (ported from the AMB engine, C23): asked before the copy callback of a host weight; returning true means
+    // the copy callback orders its own work after the split backend's stream (events), so the scheduler does NOT
+    // synchronize the split backend first. NULL (the default): always synchronize, as before
+    typedef bool (*ggml_backend_sched_copy_nosync_callback)(const struct ggml_tensor * src, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_copy_nosync_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_nosync_callback callback, void * user_data);
+
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
+
+    // AMB_ELASTIC_COMPUTE: lending the unused top of a compute buffer
+    // called at the end of every successful ggml_backend_sched_alloc_graph: the graph tensors have their addresses,
+    // nothing has been written to them yet
+    typedef void (*ggml_backend_sched_alloc_callback)(ggml_backend_sched_t sched, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_alloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_alloc_callback callback, void * user_data);
+    // called right before the compute buffer of `backend` is freed to be reallocated by a reserve
+    typedef void (*ggml_backend_sched_buffer_free_callback)(ggml_backend_sched_t sched, ggml_backend_t backend, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_buffer_free_callback(ggml_backend_sched_t sched, ggml_backend_sched_buffer_free_callback callback, void * user_data);
+    // the highest end of a tensor placed in the compute buffer of `backend` by the current assignment (SIZE_MAX: not in
+    // the first chunk only); the compute buffer (its first chunk, NULL if none) and its number of chunks; forgetting the
+    // current assignment so that the next allocation plans anew from offset 0 (the buffers stay)
+    GGML_API size_t                ggml_backend_sched_get_alloc_high_water(ggml_backend_sched_t sched, ggml_backend_t backend);
+    GGML_API ggml_backend_buffer_t ggml_backend_sched_get_compute_buffer(ggml_backend_sched_t sched, ggml_backend_t backend, int * n_chunks);
+    GGML_API void                  ggml_backend_sched_invalidate_alloc(ggml_backend_sched_t sched);
 
     //
     // Meta backend
