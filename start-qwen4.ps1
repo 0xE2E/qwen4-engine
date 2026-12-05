@@ -65,7 +65,7 @@ if ($Stock) {
         AMB_PF_OVERLAP = '1'; AMB_PF_NOSYNC = '1'; AMB_PF_OVERLAP_SLOTS = '4'; AMB_PF_RING_BORROW = '1'
         AMB_FA_SPARSE_MIN_KV = '4096'; AMB_PLE_CONV_SHIFT = '1'; AMB_H2D_ZC = '1'; AMB_MMVQ_F32_SMALLK = '1'
         AMB_QSA_DIRECT = '1'; AMB_ELASTIC_COMPUTE = '1'; AMB_ELASTIC_KV = '1'; AMB_MOE_PUBLISH = '1'
-        AMB_HC_POST_SIG = '1'
+        AMB_HC_POST_SIG = '1'; AMB_MMVQ_SMALLK_MC = '1'; AMB_KPOOL_MASK_THREADS = '8'
     }
     if (-not $Exact) {
         if ($NoCopy) {

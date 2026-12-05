@@ -5,6 +5,7 @@
 #include "llama-io.h"
 #include "llama-model.h"
 
+#include <thread>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -943,25 +944,49 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         const T keep = llama_cast<T>(0.0f);
         const T drop = llama_cast<T>(-INFINITY);
 
-        for (uint32_t i = 0; i < n_tokens; ++i) {
-            const llama_seq_id s = ubatch->seq_id[i][0];
-            const llama_pos    p = ubatch->pos[i];
+        // each row is written once (drop | keep | drop); rows are independent
+        auto fill_rows = [&](uint32_t i0, uint32_t i1) {
+            for (uint32_t i = i0; i < i1; ++i) {
+                const llama_seq_id s = ubatch->seq_id[i][0];
+                const llama_pos    p = ubatch->pos[i];
 
-            T * row = data + (size_t) i*n_pool;
-            std::fill(row, row + n_pool, drop);
+                T * row = data + (size_t) i*n_pool;
 
-            const uint32_t p0 = seq_pool_start[s];
-            const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
-            const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
-                (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
-            std::fill(row + p0, row + p0 + nv, keep);
+                const uint32_t p0 = seq_pool_start[s];
+                const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+                const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+                    (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
+                std::fill(row,           row + p0,      drop);
+                std::fill(row + p0,      row + p0 + nv, keep);
+                std::fill(row + p0 + nv, row + n_pool,  drop);
 
-            // Finite visible pools occupy the first min(nv, n_top) ranked slots.
-            if (gm != nullptr) {
-                const uint32_t nvc = std::min(nv, n_top);
-                float * grow = gm + (size_t) i*n_sel;
-                std::fill(grow,                        grow + (size_t) nvc*kpool,  0.0f);
-                std::fill(grow + (size_t) nvc*kpool,   grow + (size_t) n_top*kpool, -INFINITY);
+                // Finite visible pools occupy the first min(nv, n_top) ranked slots.
+                if (gm != nullptr) {
+                    const uint32_t nvc = std::min(nv, n_top);
+                    float * grow = gm + (size_t) i*n_sel;
+                    std::fill(grow,                        grow + (size_t) nvc*kpool,  0.0f);
+                    std::fill(grow + (size_t) nvc*kpool,   grow + (size_t) n_top*kpool, -INFINITY);
+                }
+            }
+        };
+        // AMB_KPOOL_MASK_THREADS=n (default 1 = off): a large mask (n_tokens x n_pool, ~94 MB at 4096 tokens and 44k
+        // context) took 2-9 ms of host time per ubatch on one thread, with the GPU idle
+        static const uint32_t n_thr_max = [] {
+            const char * v = getenv("AMB_KPOOL_MASK_THREADS");
+            return (uint32_t) std::clamp(v ? atoi(v) : 1, 1, 32);
+        }();
+        const uint32_t n_thr = (size_t) n_tokens*n_pool >= ((size_t) 4 << 20) ? std::min(n_thr_max, n_tokens) : 1;
+        if (n_thr <= 1) {
+            fill_rows(0, n_tokens);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(n_thr - 1);
+            for (uint32_t t = 1; t < n_thr; ++t) {
+                workers.emplace_back(fill_rows, (uint32_t) ((uint64_t) n_tokens*t/n_thr), (uint32_t) ((uint64_t) n_tokens*(t + 1)/n_thr));
+            }
+            fill_rows(0, (uint32_t) ((uint64_t) n_tokens/n_thr));
+            for (auto & w : workers) {
+                w.join();
             }
         }
     };

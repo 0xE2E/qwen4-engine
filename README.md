@@ -96,7 +96,7 @@ sessions** (real prompts with tool calls and reasoning), cut at the stated conte
 |---|---:|---:|---:|---:|
 | Default profile | 159.5 | 163.8 | 139.2 | 153.3 |
 | MTP only | 146.3 | 138.7 | 128.2 | — |
-| Exact | — | 104.7 | 100.8 | 93.1 |
+| Exact | 111.3 | 104.7 | 100.8 | 93.1 |
 
 **Reading these numbers**
 
@@ -158,6 +158,25 @@ expert misses. Three tokens is the measured sweet spot.
 |---|---|---|
 | Fused hyper-connection gate | `AMB_HC_POST_SIG` | sigmoid and scale run inside the combine kernel, 160 fewer kernels per token |
 | Small-K matvec | `AMB_MMVQ_F32_SMALLK` | narrower thread groups for the Q8_0 projections with short rows |
+| Small-K matvec at 2–4 tokens | `AMB_MMVQ_SMALLK_MC` | the same short-row projections in a verify batch run one warp per block instead of leaving 3 of 4 warps idle; each row sum is bit-identical |
+| Threaded pool-mask fill | `AMB_KPOOL_MASK_THREADS` | the sparse-attention pool mask of a large prompt batch (~94 MB at 42k) is filled on 8 host threads: 4.2 → 2.1 ms per batch with the GPU idle |
+
+### Where it stands against the hardware
+
+Measured on this GPU: 826 GB/s VRAM read, 75 TFLOP/s BF16 and 248 TOP/s INT8 compute. Single-stream decode does
+2–4 FLOPs per byte read, far left of the ridge (91–301), so its ceiling is memory bandwidth, not compute.
+
+| Part of a decode step | Measured | Reference |
+|---|---|---|
+| Large dense Q8_0 matvecs | 610–640 GB/s | 600–615 GB/s for an ideal streaming read of the same bytes in one launch |
+| Expert miss upload | 42 GB/s for one expert, ~49 GB/s batched | the PCIe link |
+| Expert cache policy | 95.3% hits | 96.9% for the Belady oracle on the same trace and size |
+| GPU busy during a token | 98.5% | — |
+
+Prefill is compute-bound and already runs on the INT8 tensor-core path: dense Q8_0 matmuls reach 84–97 TOP/s, expert
+matmuls 40–57, which is their bound once the weight bytes they must read are counted; kernels are busy 90.6% of the
+time. What is left for exact changes is about 1% per item. The next real step would be fewer weight bytes per token,
+which is a quantization change and not an engine one.
 
 ## Profiles and switches
 
@@ -190,6 +209,7 @@ Anything after the named options is passed to `llama-server` unchanged.
 
 | Version | What changed | Decode at ~42k |
 |---|---|---:|
+| [v1.4](https://github.com/0xE2E/qwen4-engine/releases/tag/v1.4) | two small exact changes (short-row matvec at 2–4 tokens, threaded pool-mask fill), roofline placement of decode and prefill | same as v1.3 within noise |
 | [v1.3](https://github.com/0xE2E/qwen4-engine/releases/tag/v1.3) | copy drafting with a self-scoring gate, rollback fixes, fused hyper-connection gate | 163.8 |
 | [v1.2](https://github.com/0xE2E/qwen4-engine/releases/tag/v1.2) | expert ids published to mapped host memory | 136.4 |
 | [v1.1](https://github.com/0xE2E/qwen4-engine/releases/tag/v1.1) | idle KV lent to the expert cache | 127.1 |

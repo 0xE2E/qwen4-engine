@@ -507,6 +507,10 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
             return 2;
         }
+        // AMB_MMVQ_SMALLK_MC: at 2-8 tokens a small-K row fits one warp; one warp per block keeps every lane busy
+        if (table_id == MMVQ_PARAMETERS_GENERIC && small_k && ncols_dst > 1) {
+            return 1;
+        }
         switch (ncols_dst) {
             case 1:
             case 2:
@@ -686,7 +690,8 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
             case 6:
             case 7:
             case 8:
-                return 2;
+                // AMB_MMVQ_SMALLK_MC: small K at 2-8 tokens, one row per warp as at 1 token
+                return small_k ? (nwarps > 2 ? nwarps : 8) : 2;
             default:
                 return 1;
         }
@@ -1376,29 +1381,39 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 launch(std::false_type{}, std::false_type{});
             }
         } break;
-        case 2: {
-            constexpr int c_ncols_dst = 2;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 3: {
-            constexpr int c_ncols_dst = 3;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
+        case 2:
+        case 3:
         case 4: {
-            constexpr int c_ncols_dst = 4;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
+            // AMB_MMVQ_SMALLK_MC=1: one warp per block, 8 rows per warp, at 2-4 tokens for Q8_0 rows of at most one warp K step
+            // (Qwen4 hc_*_up, K=256), which leave 3 of the 4 warps of a block idle; each row sum is bit-identical
+            static const bool amb_smallk_mc = getenv("AMB_MMVQ_SMALLK_MC") != nullptr;
+            const auto launch_mc = [&](auto ncols_tag, auto small_k_tag) {
+                constexpr int  c_ncols_dst = decltype(ncols_tag)::value;
+                constexpr bool c_small_k   = decltype(small_k_tag)::value;
+                const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, c_small_k);
+                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                     sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                     dims.first, dims.second, 0, ids_stride, stream);
+            };
+            const auto launch_n = [&](auto ncols_tag) {
+                if constexpr (type == GGML_TYPE_Q8_0) {
+                    // only when the whole row is one warp's single K step: a second step in the same lane would fuse its
+                    // multiply-add (FMA) where the 4-warp layout adds partial sums, so a longer K would not be bit-exact
+                    if (amb_smallk_mc && table_id == MMVQ_PARAMETERS_GENERIC && blocks_per_row_x <= blocks_per_iter_1warp) {
+                        launch_mc(ncols_tag, std::true_type{});
+                        return;
+                    }
+                }
+                launch_mc(ncols_tag, std::false_type{});
+            };
+            if (ncols_dst == 2) {
+                launch_n(std::integral_constant<int, 2>{});
+            } else if (ncols_dst == 3) {
+                launch_n(std::integral_constant<int, 3>{});
+            } else {
+                launch_n(std::integral_constant<int, 4>{});
+            }
         } break;
         case 5: {
             constexpr int c_ncols_dst = 5;
