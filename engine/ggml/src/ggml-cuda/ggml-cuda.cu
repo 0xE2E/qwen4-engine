@@ -1435,10 +1435,12 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
 
 static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size);
 static ggml_backend_buffer_t ggml_backend_cuda_elastic_span_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size);
+static ggml_backend_buffer_t ggml_backend_cuda_elastic_lazy_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size);
 
 static bool ggml_backend_buft_is_cuda_elastic(ggml_backend_buffer_type_t buft) {
     return buft != nullptr && (buft->iface.alloc_buffer == ggml_backend_cuda_elastic_buffer_type_alloc_buffer ||
-                               buft->iface.alloc_buffer == ggml_backend_cuda_elastic_span_buffer_type_alloc_buffer);
+                               buft->iface.alloc_buffer == ggml_backend_cuda_elastic_span_buffer_type_alloc_buffer ||
+                               buft->iface.alloc_buffer == ggml_backend_cuda_elastic_lazy_buffer_type_alloc_buffer);
 }
 
 // a buffer type the CUDA backend of `device` reads and writes directly: the plain one or an elastic one of that device
@@ -1590,23 +1592,34 @@ static ggml_backend_buffer_t ggml_backend_cuda_elastic_span_buffer_type_alloc_bu
     return ggml_cuda_elastic_alloc(buft, size, std::max<size_t>(1, g_elastic_span_chunks[device]));
 }
 
+// AMB_VIS_SWAP: a buffer of address space only (nothing mapped), one span longer than asked so that whole borrowed
+// mappings fit; its owner moves memory in before it writes and out again after (ggml_backend_cuda_elastic_move_spans)
+static ggml_backend_buffer_t ggml_backend_cuda_elastic_lazy_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    const int device = ((ggml_backend_cuda_buffer_type_context *) buft->context)->device;
+    const size_t span = std::max<size_t>(1, g_elastic_span_chunks[device])*ggml_cuda_info().devices[device].vmm_granularity;
+    // address space for what a borrower maps here: the size plus its guard (under one span), in whole mappings of the
+    // lender, so up to one more span
+    return ggml_cuda_elastic_alloc(buft, size + 2*span, 0);
+}
+
 // the elastic buffer types of a device: same name, alignment and tensor sizes as the plain CUDA buffer type
-// (ggml_backend_buft_is_cuda holds), span = false: single chunks, span = true: the compute buffer type, mappings of
-// g_elastic_span_chunks chunks; nullptr without VMM
-static ggml_backend_buffer_type_t ggml_cuda_elastic_buft(int device, bool span) {
+// (ggml_backend_buft_is_cuda holds), span = 0: single chunks, span = 1: the compute buffer type, mappings of
+// g_elastic_span_chunks chunks, span = 2: the lazy type (AMB_VIS_SWAP); nullptr without VMM
+static ggml_backend_buffer_type_t ggml_cuda_elastic_buft(int device, int span) {
     static std::mutex mutex;
     std::lock_guard<std::mutex> lock(mutex);
     if (device < 0 || device >= ggml_backend_cuda_get_device_count() ||
             !ggml_cuda_info().devices[device].vmm || ggml_cuda_info().devices[device].vmm_granularity == 0) {
         return nullptr;
     }
-    static ggml_backend_buffer_type types[2][GGML_CUDA_MAX_DEVICES];
-    static bool initialized[2][GGML_CUDA_MAX_DEVICES] = {};
+    static ggml_backend_buffer_type types[3][GGML_CUDA_MAX_DEVICES];
+    static bool initialized[3][GGML_CUDA_MAX_DEVICES] = {};
     if (!initialized[span][device]) {
         types[span][device] = {
             /* .iface    = */ {
                 /* .get_name         = */ ggml_backend_cuda_buffer_type_get_name,
-                /* .alloc_buffer     = */ span ? ggml_backend_cuda_elastic_span_buffer_type_alloc_buffer : ggml_backend_cuda_elastic_buffer_type_alloc_buffer,
+                /* .alloc_buffer     = */ span == 2 ? ggml_backend_cuda_elastic_lazy_buffer_type_alloc_buffer :
+                                          span == 1 ? ggml_backend_cuda_elastic_span_buffer_type_alloc_buffer : ggml_backend_cuda_elastic_buffer_type_alloc_buffer,
                 /* .alloc_buffer_n   = */ NULL,
                 /* .get_alignment    = */ ggml_backend_cuda_buffer_type_get_alignment,
                 /* .get_max_size     = */ NULL,
@@ -1629,14 +1642,14 @@ static int ggml_cuda_elastic_device_of(ggml_backend_buffer_type_t buft) {
 // the chunk size of the elastic buffers of the device of a CUDA buffer type, 0 without VMM
 static size_t ggml_backend_cuda_elastic_granularity(ggml_backend_buffer_type_t buft) {
     const int device = ggml_cuda_elastic_device_of(buft);
-    return ggml_cuda_elastic_buft(device, false) ? ggml_cuda_info().devices[device].vmm_granularity : 0;
+    return ggml_cuda_elastic_buft(device, 0) ? ggml_cuda_info().devices[device].vmm_granularity : 0;
 }
 
 // the compute buffer type: fully mapped elastic buffers in mappings of span_bytes (rounded to whole chunks; fixed by
 // the first call for a device)
 static ggml_backend_buffer_type_t ggml_backend_cuda_elastic_span_buffer_type(ggml_backend_buffer_type_t of, size_t span_bytes) {
     const int device = ggml_cuda_elastic_device_of(of);
-    ggml_backend_buffer_type_t res = ggml_cuda_elastic_buft(device, true);
+    ggml_backend_buffer_type_t res = ggml_cuda_elastic_buft(device, 1);
     if (res != nullptr && g_elastic_span_chunks[device] == 0) {
         const size_t gran = ggml_cuda_info().devices[device].vmm_granularity;
         g_elastic_span_chunks[device] = std::max<size_t>(1, (span_bytes + gran - 1)/gran);
@@ -1644,9 +1657,14 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_elastic_span_buffer_type(ggm
     return res;
 }
 
+// AMB_VIS_SWAP: the lazy buffer type of the device of `of` (nullptr without VMM)
+static ggml_backend_buffer_type_t ggml_backend_cuda_elastic_lazy_buffer_type(ggml_backend_buffer_type_t of) {
+    return ggml_cuda_elastic_buft(ggml_cuda_elastic_device_of(of), 2);
+}
+
 // an elastic buffer of `size` bytes on the device of `of` with nothing mapped
 static ggml_backend_buffer_t ggml_backend_cuda_elastic_buffer_reserve(ggml_backend_buffer_type_t of, size_t size) {
-    ggml_backend_buffer_type_t buft = ggml_cuda_elastic_buft(ggml_cuda_elastic_device_of(of), false);
+    ggml_backend_buffer_type_t buft = ggml_cuda_elastic_buft(ggml_cuda_elastic_device_of(of), 0);
     return buft ? ggml_cuda_elastic_alloc(buft, size, 0) : nullptr;
 }
 
@@ -6247,6 +6265,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_elastic_span_buffer_type") == 0) {
         return (void *)ggml_backend_cuda_elastic_span_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_cuda_elastic_lazy_buffer_type") == 0) {
+        return (void *)ggml_backend_cuda_elastic_lazy_buffer_type;
     }
     if (strcmp(name, "ggml_backend_cuda_elastic_buffer_reserve") == 0) {
         return (void *)ggml_backend_cuda_elastic_buffer_reserve;

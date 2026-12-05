@@ -8,6 +8,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "llama.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -64,7 +65,7 @@ ggml_backend_dev_t mtmd_select_device(bool use_gpu, ggml_backend_dev_t device) {
 }
 
 mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data) {
+                             ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data, bool vram_swap) : vram_swap(vram_swap) {
     threadpool = mtmd_threadpool_init(n_threads);
 
     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
@@ -91,6 +92,16 @@ mtmd_backends::mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_n
         LOG_INF("%s: using %s backend\n", __func__, ggml_backend_name(backend));
         ptrs.push_back(backend);
         bufts.push_back(ggml_backend_get_default_buffer_type(backend));
+        if (vram_swap) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(device);
+            auto lazy_fn = (ggml_backend_buffer_type_t (*)(ggml_backend_buffer_type_t))
+                (reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_lazy_buffer_type") : nullptr);
+            ggml_backend_buffer_type_t lazy = lazy_fn ? lazy_fn(bufts.back()) : nullptr;
+            if (lazy == nullptr) {
+                throw std::runtime_error("AMB_VIS_SWAP=1 needs a CUDA device with virtual memory management");
+            }
+            bufts.back() = lazy;
+        }
     } else {
         backend = backend_cpu;
         LOG_INF("%s: using CPU backend\n", __func__);
@@ -660,6 +671,42 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (!ggml_backend_sched_alloc_graph(backends.sched.get(), gf)) {
         LOG_ERR("%s: failed to allocate compute graph\n", __func__);
         return false;
+    }
+
+    // AMB_VIS_SWAP: borrow memory for the weights and for this graph, upload the weights; given back when encode returns
+    struct swap_scope {
+        mtmd_backends * b = nullptr;
+        size_t  bytes[2] = { 0, 0 };
+        int64_t t[3]     = { 0, 0, 0 };
+        ~swap_scope() {
+            if (b != nullptr) {
+                ggml_backend_synchronize(b->backend);
+                const int64_t t3 = ggml_time_us();
+                llama_amb_lend_return(b->lender);
+                LOG_INF("amb_vis_swap: borrowed %.0f MiB (weights %.0f + graph %.0f): lend %.1f ms, upload %.1f ms, encode %.1f ms, return %.1f ms\n",
+                        (bytes[0] + bytes[1]) / 1048576.0, bytes[0] / 1048576.0, bytes[1] / 1048576.0, (t[1] - t[0]) / 1e3,
+                        (t[2] - t[1]) / 1e3, (t3 - t[2]) / 1e3, (ggml_time_us() - t3) / 1e3);
+            }
+        }
+    } swap;
+    if (backends.vram_swap) {
+        const size_t guard = 4u * 1024 * 1024; // kernels may read a little past the end of a tensor
+        int n_bufs = 0;
+        ggml_backend_buffer_t bufs[2] = { model.buf.get(), ggml_backend_sched_get_compute_buffer(backends.sched.get(), backends.backend, &n_bufs) };
+        const size_t hw = ggml_backend_sched_get_alloc_high_water(backends.sched.get(), backends.backend);
+        swap.bytes[0] = ggml_backend_buffer_get_size(model.buf_host.get()) + guard;
+        swap.bytes[1] = hw + guard;
+        swap.t[0] = ggml_time_us();
+        if (backends.lender == nullptr || model.swap_blob == nullptr || bufs[1] == nullptr || n_bufs != 1 || hw == SIZE_MAX ||
+                !llama_amb_lend(backends.lender, bufs, swap.bytes, 2)) {
+            LOG_ERR("%s: amb_vis_swap: could not borrow %.0f MiB for this image (weights %.0f + graph %.0f); lower --image-max-tokens\n", __func__,
+                    (swap.bytes[0] + swap.bytes[1]) / 1048576.0, swap.bytes[0] / 1048576.0, swap.bytes[1] / 1048576.0);
+            return false;
+        }
+        swap.b = &backends;
+        swap.t[1] = ggml_time_us();
+        ggml_backend_tensor_set(model.swap_blob, ggml_backend_buffer_get_base(model.buf_host.get()), 0, ggml_nbytes(model.swap_blob));
+        swap.t[2] = ggml_time_us();
     }
 
     // set inputs

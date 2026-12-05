@@ -935,7 +935,12 @@ struct mtmd_context {
 
         ggml_backend_dev_t device = mtmd_select_device(ctx_params.use_gpu, ctx_params.device);
 
+        // AMB_VIS_SWAP=1 (default off): no device memory is held between encodes, see mtmd_backends
+        const char * swap_env = getenv("AMB_VIS_SWAP");
+        const bool vram_swap = !no_alloc && device != nullptr && swap_env != nullptr && strcmp(swap_env, "1") == 0;
+
         mtmd_model_params model_params;
+        model_params.vram_swap                   = vram_swap;
         model_params.image_min_tokens            = ctx_params.image_min_tokens;
         model_params.image_max_tokens            = ctx_params.image_max_tokens;
         model_params.no_alloc                    = no_alloc;
@@ -951,6 +956,9 @@ struct mtmd_context {
         if (!models.v && !models.a && !models.gen_a) {
             throw std::runtime_error(mtmd_format("Failed to load mmproj model from %s\n", mmproj_fname));
         }
+        if (vram_swap && (models.a || models.gen_a)) {
+            throw std::runtime_error("AMB_VIS_SWAP=1 supports a vision-only mmproj\n");
+        }
 
         int max_nodes = 0;
         for (const auto * m : { models.v.get(), models.a.get(), models.gen_a.get() }) {
@@ -961,12 +969,12 @@ struct mtmd_context {
 
         // no_alloc only measures memory, nothing is computed
         backends = std::make_unique<mtmd_backends>(device, no_alloc ? 1 : ctx_params.n_threads, max_nodes,
-                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data);
+                                                   ctx_params.cb_eval, ctx_params.cb_eval_user_data, vram_swap);
 
         // like llama_context::sched_reserve(), each warmup reserves its graph on the shared scheduler
         mtmd_subctx_params sctx_params {
             /* flash_attn_type   */ mtmd_to_flash_attn_type(ctx_params.flash_attn_type),
-            /* warmup            */ ctx_params.warmup,
+            /* warmup            */ ctx_params.warmup && !vram_swap, // the first encode reserves instead
         };
         if (models.v) {
             ctx_v = std::make_unique<mtmd_subcontext>(*models.v, *backends, sctx_params);
@@ -1674,6 +1682,14 @@ mtmd_context * mtmd_init_from_file(const char * mmproj_fname,
         LOG_ERR("%s: error: %s\n", __func__, e.what());
         return nullptr;
     }
+}
+
+void mtmd_set_vram_lender(mtmd_context * ctx, struct llama_context * lctx) {
+    ctx->backends->lender = lctx;
+}
+
+bool mtmd_uses_vram_swap(const mtmd_context * ctx) {
+    return ctx->backends->vram_swap;
 }
 
 void mtmd_free(mtmd_context * ctx) {

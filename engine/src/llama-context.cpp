@@ -2365,6 +2365,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         LLAMA_LOG_ERROR("%s: n_tokens == 0\n", __func__);
         return -1;
     }
+    if (!el_vis.empty()) {
+        LLAMA_LOG_ERROR("%s: amb_vis_swap: the compute buffer was still lent to the vision encoder, taking it back\n", __func__);
+        amb_lend_return();
+    }
 
     if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
         LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
@@ -2872,6 +2876,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
+
 
     return 0;
 }
@@ -4210,6 +4215,133 @@ void llama_context::el_kv_need_cb(void * ud) {
     auto * lctx = static_cast<llama_context *>(ud);
     lctx->el_kv_n_need++;
     lctx->el_cmp_take("take (kv growth)");
+}
+
+// AMB_VIS_SWAP, see llama_amb_lend in llama.h
+namespace {
+struct el_vis_fns_t {
+    size_t (*n_chunks)(ggml_backend_buffer_t) = nullptr;
+    size_t (*span_of)(ggml_backend_buffer_t, size_t) = nullptr;
+    bool   (*move_spans)(ggml_backend_buffer_t, const size_t *, ggml_backend_buffer_t, const size_t *, size_t, bool, size_t *) = nullptr;
+};
+el_vis_fns_t el_vis_fns(ggml_backend_t backend) {
+    el_vis_fns_t f;
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (reg) {
+        f.n_chunks   = (decltype(f.n_chunks))   ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_n_chunks");
+        f.span_of    = (decltype(f.span_of))    ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_span_of");
+        f.move_spans = (decltype(f.move_spans)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_move_spans");
+    }
+    return f;
+}
+}
+
+// the compute buffer with everything taken back from the MoE cache, and its mappings above the keep region + guard chunk
+ggml_backend_buffer_t llama_context::amb_lend_source(std::vector<size_t> & heads, std::vector<size_t> & lens) {
+    if (!el_cmp || el_cmp->off || el_cmp->keep == 0 || !sched || !el_vis.empty()) {
+        return nullptr;
+    }
+    el_cmp_take("take (vision encoder)");
+    int n_bufs = 0;
+    ggml_backend_buffer_t buf = ggml_backend_sched_get_compute_buffer(sched.get(), el_cmp->backend, &n_bufs);
+    const el_vis_fns_t f = el_vis_fns(el_cmp->backend);
+    if (buf == nullptr || n_bufs != 1 || !f.n_chunks || !f.span_of || !f.move_spans) {
+        return nullptr;
+    }
+    const size_t end = f.n_chunks(buf);
+    for (size_t c = el_cmp->keep/el_cmp->gran + 1; c < end; ) {
+        const size_t k = f.span_of(buf, c);
+        if (k > 0) {
+            heads.push_back(c);
+            lens.push_back(k);
+        }
+        c += std::max<size_t>(1, k);
+    }
+    return buf;
+}
+
+size_t llama_context::amb_lendable() {
+    std::vector<size_t> heads, lens;
+    size_t res = 0;
+    if (amb_lend_source(heads, lens) != nullptr) {
+        for (size_t k : lens) {
+            res += k*el_cmp->gran;
+        }
+    }
+    return res;
+}
+
+bool llama_context::amb_lend(ggml_backend_buffer_t * dst, const size_t * bytes, size_t n) {
+    std::vector<size_t> heads, lens;
+    ggml_backend_buffer_t buf = amb_lend_source(heads, lens);
+    if (buf == nullptr) {
+        return false;
+    }
+    const el_vis_fns_t f = el_vis_fns(el_cmp->backend);
+    // plan first: whole mappings in order, each destination filled from its chunk 0
+    std::vector<el_vis_move> plan(n);
+    size_t i_src = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const size_t need = (bytes[i] + el_cmp->gran - 1)/el_cmp->gran;
+        size_t got = 0;
+        plan[i].dst = dst[i];
+        while (got < need && i_src < heads.size()) {
+            plan[i].heads.push_back(heads[i_src]);
+            plan[i].starts.push_back(got);
+            got += lens[i_src++];
+        }
+        if (got < need || got > f.n_chunks(dst[i])) {
+            size_t total = 0, largest = 0;
+            for (size_t k : lens) {
+                total  += k;
+                largest = std::max(largest, k);
+            }
+            LLAMA_LOG_ERROR("amb_vis_swap: buffer %zu of %zu needs %.0f MiB, got %.0f MiB, its address space is %.0f MiB; the compute "
+                    "buffer has %.0f MiB above the keep region in %zu mappings (largest %.0f MiB)\n", i + 1, n, need*el_cmp->gran/1048576.0,
+                    got*el_cmp->gran/1048576.0, f.n_chunks(dst[i])*el_cmp->gran/1048576.0, total*el_cmp->gran/1048576.0, lens.size(),
+                    largest*el_cmp->gran/1048576.0);
+            return false;
+        }
+    }
+    el_vis_src = buf;
+    for (auto & m : plan) {
+        if (!f.move_spans(buf, m.heads.data(), m.dst, m.starts.data(), m.heads.size(), false, nullptr)) {
+            GGML_ABORT("amb_vis_swap: moving mappings of the compute buffer failed");
+        }
+        el_vis.push_back(std::move(m));
+    }
+    // as after a give: nothing computed so far may be replayed or reuse its addresses
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_invalidate_alloc(sched.get());
+    return true;
+}
+
+void llama_context::amb_lend_return() {
+    const el_vis_fns_t f = el_cmp ? el_vis_fns(el_cmp->backend) : el_vis_fns_t();
+    for (auto & m : el_vis) {
+        if (!f.move_spans || !f.move_spans(m.dst, m.starts.data(), el_vis_src, m.heads.data(), m.heads.size(), true, nullptr)) {
+            GGML_ABORT("amb_vis_swap: returning mappings to the compute buffer failed");
+        }
+    }
+    el_vis.clear();
+    el_vis_src = nullptr;
+}
+
+size_t llama_amb_lendable(llama_context * ctx) {
+    return ctx->amb_lendable();
+}
+
+bool llama_amb_lend(llama_context * ctx, ggml_backend_buffer_t * dst, const size_t * bytes, size_t n) {
+    return ctx->amb_lend(dst, bytes, n);
+}
+
+void llama_amb_lend_return(llama_context * ctx) {
+    ctx->amb_lend_return();
 }
 
 void llama_context::el_cmp_log(const char * event) const {

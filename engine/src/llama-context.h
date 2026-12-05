@@ -518,6 +518,21 @@ private:
     size_t   el_kv_lent   = 0;    // bytes lent by the KV caches at the last give
     static void el_kv_need_cb(void * ud);
 
+    // AMB_VIS_SWAP: mappings of the compute buffer moved under the buffers of another model, see llama_amb_lend
+    struct el_vis_move {
+        ggml_backend_buffer_t dst;
+        std::vector<size_t>   heads;  // head chunks in the compute buffer
+        std::vector<size_t>   starts; // their first chunks in dst
+    };
+    std::vector<el_vis_move> el_vis;
+    ggml_backend_buffer_t    el_vis_src = nullptr;
+    ggml_backend_buffer_t amb_lend_source(std::vector<size_t> & heads, std::vector<size_t> & lens);
+public:
+    size_t amb_lendable();
+    bool   amb_lend(ggml_backend_buffer_t * dst, const size_t * bytes, size_t n);
+    void   amb_lend_return();
+private:
+
     void el_cmp_init();
     void el_cmp_measure_keep(const llama_memory_context_i * mctx);
     void el_cmp_give(uint32_t n_tokens);

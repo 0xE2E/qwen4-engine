@@ -2407,8 +2407,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
         if (!is_mem_shared) {
-            batch.clear();
-
             // pair each token with the tgt embedding shifted right by one position, and
             // the first token of each sequence with the pending embedding from a previous run
             // assumes that the tokens in the batch are sequential for each sequence
@@ -2426,49 +2424,64 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
 
-            for (int k = 0; k < n_tokens; ++k) {
-                const auto & t = batch_in.tokens[k];
-
-                const llama_seq_id seq_id = t.seq_id;
-
-                // vision tokens carry an embedding instead of an id
-                const int32_t idx = t.id != LLAMA_TOKEN_NULL
-                    ? batch.add(t.id, t.pos[0], seq_id, false)
-                    : batch.add_embd(t.embd, t.pos.data(), seq_id, false);
-
-                if (dev_rows) {
-                    batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? n_batch_tgt + seq_id : k - 1);
-                    continue;
-                }
-
-                const float * h_row = k == i_batch_beg[seq_id]
-                    ? pending_h[seq_id].data()
-                    : h_tgt + (size_t) (k - 1) * n_embd;
-
-                batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
-            }
-
             auto * mem_dft = llama_get_memory(ctx_dft);
 
             bool ok = true;
-            for (int head = 0; head < n_mtp_layers; ++head) {
-                if (chain_heads) {
-                    // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
-                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                        if (i_batch_beg[seq_id] < 0) {
-                            continue;
-                        }
-                        llama_memory_seq_rm(mem_dft, seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0], -1);
-                    }
-                    llama_set_nextn_layer_offset(ctx_dft, head);
+
+            // the draft context takes token ids or embeddings, not both in one batch: a target batch that mixes them
+            // (AMB_VIS_ONE_BATCH) is replayed in runs of one kind; the h rows keep their index in the target batch
+            for (int k0 = 0, k1 = 0; k0 < n_tokens && ok; k0 = k1) {
+                const bool is_tok = batch_in.tokens[k0].id != LLAMA_TOKEN_NULL;
+                for (k1 = k0 + 1; k1 < n_tokens && (batch_in.tokens[k1].id != LLAMA_TOKEN_NULL) == is_tok; ++k1) {
                 }
 
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-                if (rc != 0) {
-                    SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
-                            head, (int) rc, (int) batch_in.tokens[0].pos[0]);
-                    ok = false;
-                    break;
+                batch.clear();
+
+                for (int k = k0; k < k1; ++k) {
+                    const auto & t = batch_in.tokens[k];
+
+                    const llama_seq_id seq_id = t.seq_id;
+
+                    // vision tokens carry an embedding instead of an id
+                    const int32_t idx = t.id != LLAMA_TOKEN_NULL
+                        ? batch.add(t.id, t.pos[0], seq_id, false)
+                        : batch.add_embd(t.embd, t.pos.data(), seq_id, false);
+
+                    if (dev_rows) {
+                        batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? n_batch_tgt + seq_id : k - 1);
+                        continue;
+                    }
+
+                    const float * h_row = k == i_batch_beg[seq_id]
+                        ? pending_h[seq_id].data()
+                        : h_tgt + (size_t) (k - 1) * n_embd;
+
+                    batch.set_embd_state(idx, { h_row, 1, (size_t) n_embd });
+                }
+
+                for (int head = 0; head < n_mtp_layers; ++head) {
+                    if (chain_heads) {
+                        // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
+                        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                            int kf = k0; // the first entry of the sequence in this run
+                            while (kf < k1 && batch_in.tokens[kf].seq_id != seq_id) {
+                                kf++;
+                            }
+                            if (kf == k1) {
+                                continue;
+                            }
+                            llama_memory_seq_rm(mem_dft, seq_id, batch_in.tokens[kf].pos[0], -1);
+                        }
+                        llama_set_nextn_layer_offset(ctx_dft, head);
+                    }
+
+                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (rc != 0) {
+                        SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
+                                head, (int) rc, (int) batch_in.tokens[0].pos[0]);
+                        ok = false;
+                        break;
+                    }
                 }
             }
 

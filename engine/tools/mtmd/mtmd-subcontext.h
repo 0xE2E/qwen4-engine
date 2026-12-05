@@ -48,7 +48,12 @@ struct mtmd_backends {
 
     // device nullptr means CPU
     mtmd_backends(ggml_backend_dev_t device, int n_threads, int max_nodes,
-                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
+                  ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data, bool vram_swap = false);
+
+    // AMB_VIS_SWAP=1: the device buffers (weights and compute) are address space only; every encode borrows the memory
+    // of the idle compute buffer of `lender` (mtmd_set_vram_lender) and gives it back
+    bool vram_swap = false;
+    struct llama_context * lender = nullptr;
     ~mtmd_backends();
 
     std::map<ggml_backend_dev_t, size_t> get_mem_compute() const;

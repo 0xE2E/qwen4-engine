@@ -710,6 +710,14 @@ struct mtmd_model_loader {
                             get_u32(KEY_IMAGE_MAX_PIXELS, hparams.image_max_pixels, false);
                         }
                         hparams.set_warmup_n_tokens(46*46); // avoid OOM on warmup
+                        // AMB: reserve (and estimate) for the largest (square) image the limits allow. With 46x46 a larger
+                        // image grew the compute buffer at encode time, in memory the fit had given to the text model:
+                        // CUDA out of memory at 2560x1440. --image-max-tokens lowers the reservation
+                        {
+                            const int patch_area = hparams.patch_size * hparams.patch_size * hparams.n_merge * hparams.n_merge;
+                            const int side = std::max(1, (int) std::sqrt((double) (hparams.image_max_pixels / patch_area)));
+                            hparams.set_warmup_n_tokens(side * side);
+                        }
                         const int warn_min_pixels = 1024 * hparams.n_merge * hparams.n_merge * hparams.patch_size * hparams.patch_size;
                         if (hparams.image_min_pixels < warn_min_pixels) {
                             LOG_WRN("%s: Qwen-VL models require at minimum 1024 image tokens to function correctly on grounding tasks\n", __func__);
@@ -1515,7 +1523,13 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft_dev, bool no_alloc, bool vram_swap) {
+        // AMB_VIS_SWAP: the data is read into pinned host memory, the tensors move to device addresses at the end
+        ggml_backend_buffer_type_t buft = buft_dev;
+        if (vram_swap && !no_alloc) {
+            ggml_backend_buffer_type_t host = ggml_backend_dev_host_buffer_type(ggml_backend_buft_get_device(buft_dev));
+            buft = host ? host : ggml_backend_cpu_buffer_type();
+        }
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
@@ -1565,7 +1579,7 @@ struct mtmd_model_loader {
                 loaded_tensor_names.insert(name);
                 cur = data_tensor;
                 // add to weight memory counter
-                model.mem_weights[ggml_backend_buft_get_device(buft)] += ggml_nbytes(cur);
+                model.mem_weights[ggml_backend_buft_get_device(buft_dev)] += ggml_nbytes(cur);
             }
             return cur;
         };
@@ -4541,6 +4555,34 @@ struct mtmd_model_loader {
                 LOG_DBG("%s: no_alloc is set, skipping tensor data loading (%zu tensors)\n", __func__, tensors_to_load.size());
             }
             fin.close();
+
+            if (buft != buft_dev) {
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_buft_get_device(buft_dev));
+                auto lazy_fn = (ggml_backend_buffer_type_t (*)(ggml_backend_buffer_type_t))
+                    (reg ? ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_elastic_lazy_buffer_type") : nullptr);
+                ggml_backend_buffer_type_t lazy = lazy_fn ? lazy_fn(buft_dev) : nullptr;
+                char * host_base = (char *) ggml_backend_buffer_get_base(model.buf.get());
+                const size_t size = ggml_backend_buffer_get_size(model.buf.get());
+                ggml_backend_buffer_t dev_buf = lazy && host_base ? ggml_backend_buft_alloc_buffer(lazy, size) : nullptr;
+                if (dev_buf == nullptr) {
+                    throw std::runtime_error(mtmd_format("%s: AMB_VIS_SWAP=1 needs a CUDA device with virtual memory management\n", __func__));
+                }
+                char * dev_base = (char *) ggml_backend_buffer_get_base(dev_buf);
+                for (ggml_tensor * t = ggml_get_first_tensor(model.ctx_data.get()); t != nullptr; t = ggml_get_next_tensor(model.ctx_data.get(), t)) {
+                    t->data   = dev_base + ((char *) t->data - host_base);
+                    t->buffer = dev_buf;
+                }
+                model.buf_host = std::move(model.buf);
+                model.buf.reset(dev_buf);
+                ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                ggml_init_params sp = { ggml_tensor_overhead() + 256, nullptr, true };
+                model.ctx_swap.reset(ggml_init(sp));
+                model.swap_blob = ggml_new_tensor_1d(model.ctx_swap.get(), GGML_TYPE_I8, (int64_t) size);
+                model.swap_blob->data   = dev_base;
+                model.swap_blob->buffer = dev_buf;
+                LOG_INF("%s: amb_vis_swap: %.2f MiB of weights in host memory (%s), no device memory\n", __func__,
+                        size / 1024.0 / 1024.0, ggml_backend_buft_name(buft));
+            }
         }
 
     }
@@ -4710,7 +4752,7 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc);
+        loader.load_tensors(*model, buft, params.no_alloc, params.vram_swap);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));

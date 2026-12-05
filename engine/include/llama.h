@@ -592,6 +592,16 @@ extern "C" {
     LLAMA_API uint32_t llama_n_ctx_seq  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_batch    (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_ubatch   (const struct llama_context * ctx);
+
+    // AMB_VIS_SWAP (needs AMB_ELASTIC_COMPUTE=1): while ctx is idle, another model on the same GPU (the vision encoder)
+    // borrows the memory of its compute buffer above the small-graph keep region. llama_amb_lendable: the bytes that
+    // can be borrowed (0: unsupported). llama_amb_lend: takes back what the MoE cache holds, then moves whole mappings
+    // under the first bytes[i] bytes of each dst[i] (buffers of the lazy elastic CUDA buffer type with nothing mapped);
+    // false and nothing moved if they do not fit. llama_amb_lend_return: moves them back, zero filled; must be called
+    // before ctx computes again
+    LLAMA_API size_t llama_amb_lendable   (struct llama_context * ctx);
+    LLAMA_API bool   llama_amb_lend       (struct llama_context * ctx, ggml_backend_buffer_t * dst, const size_t * bytes, size_t n);
+    LLAMA_API void   llama_amb_lend_return(struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_seq_max  (const struct llama_context * ctx);
     LLAMA_API uint32_t llama_n_rs_seq   (const struct llama_context * ctx);
 

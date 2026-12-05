@@ -11,20 +11,26 @@
 
   -Exact runs without a drafter: the output tokens are then bit-identical to the engine's reference path.
   -NoCopy keeps the MTP drafter but turns copy drafting off.
+  -Mmproj <mmproj-F16.gguf> adds image input. The vision encoder then holds no VRAM between images: its weights stay in
+  pinned host RAM and each image borrows the idle compute buffer of the text model, so text speed is unchanged.
 
   Paths come from parameters or from environment variables:
     Q4_BIN     folder that contains llama-server.exe
     Q4_MODEL   Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf (the second part must sit next to it)
+    Q4_MMPROJ  mmproj-F16.gguf of the same model repository (optional, same as -Mmproj)
 
 .EXAMPLE
   .\start-qwen4.ps1 -Model D:\models\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
 .EXAMPLE
   .\start-qwen4.ps1 -Context 90000 -Port 8081 -Exact
+.EXAMPLE
+  .\start-qwen4.ps1 -Model D:\models\...-00001-of-00002.gguf -Mmproj D:\models\mmproj-F16.gguf
 #>
 [CmdletBinding()]
 param(
     [string]$Bin      = $env:Q4_BIN,
     [string]$Model    = $env:Q4_MODEL,
+    [string]$Mmproj   = $env:Q4_MMPROJ,   # vision projector (mmproj-F16.gguf): image input
     [int]   $Context  = 128000,
     [int]   $Port     = 8080,
     [string]$BindHost = '127.0.0.1',
@@ -48,12 +54,14 @@ if (-not $Bin -or -not (Test-Path (Join-Path $Bin 'llama-server.exe'))) {
     throw "llama-server.exe not found. Unzip the release into .\bin, or build engine\ and pass -Bin (or set Q4_BIN)."
 }
 if (-not $Model -or -not (Test-Path $Model)) { throw "Model not found. Pass -Model or set Q4_MODEL." }
+if ($Mmproj -and -not (Test-Path $Mmproj)) { throw "Vision projector not found: $Mmproj" }
 
 $args_ = @(
     '--model', $Model, '--host', $BindHost, '--port', $Port,
-    '--parallel', '1', '--flash-attn', 'on', '--no-context-shift', '--jinja', '--no-mmproj',
+    '--parallel', '1', '--flash-attn', 'on', '--no-context-shift', '--jinja',
     '-c', $Context, '--fit', 'on', '--fit-ctx', $Context, '--fit-target', '512', '--moe-cache-mib', 'auto'
 )
+if ($Mmproj) { $args_ += @('--mmproj', $Mmproj) } else { $args_ += '--no-mmproj' }
 
 $envs = [ordered]@{}
 if ($Stock) {
@@ -67,6 +75,7 @@ if ($Stock) {
         AMB_QSA_DIRECT = '1'; AMB_ELASTIC_COMPUTE = '1'; AMB_ELASTIC_KV = '1'; AMB_MOE_PUBLISH = '1'
         AMB_HC_POST_SIG = '1'; AMB_MMVQ_SMALLK_MC = '1'; AMB_KPOOL_MASK_THREADS = '8'
     }
+    if ($Mmproj) { $envs.AMB_VIS_SWAP = '1'; $envs.AMB_VIS_ONE_BATCH = '1' }
     if (-not $Exact) {
         if ($NoCopy) {
             $args_ += @('--spec-type', 'draft-mtp', '--spec-draft-n-max', '2')

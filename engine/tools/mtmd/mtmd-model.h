@@ -1165,6 +1165,11 @@ struct mtmd_model {
     ggml_context_ptr        ctx_data;
     ggml_backend_buffer_ptr buf;
     std::map<ggml_backend_dev_t, size_t> mem_weights;
+    // AMB_VIS_SWAP: the weights live in buf_host (pinned host RAM); buf is device address space with the same layout
+    // and no memory, swap_blob spans it (one upload per encode, see mtmd_subcontext::encode)
+    ggml_backend_buffer_ptr buf_host;
+    ggml_context_ptr        ctx_swap;
+    ggml_tensor *           swap_blob = nullptr;
 
     // embeddings
     ggml_tensor * class_embedding = nullptr;
@@ -1611,6 +1616,7 @@ struct mtmd_model_params {
     int32_t image_min_tokens = -1;
     int32_t image_max_tokens = -1;
     bool no_alloc = false; // only create the tensors, do not read their data
+    bool vram_swap = false; // AMB_VIS_SWAP
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;
 };

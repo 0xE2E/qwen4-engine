@@ -44,6 +44,8 @@ the hot ones are cached in VRAM, and every byte that moves is accounted for.
 - **Copy drafting that checks itself**: next tokens are copied from the context when the context predicts them, the
   built-in MTP head drafts otherwise, and copying switches off whenever its own measured accuracy drops.
 - **An exact profile** whose output is bit-identical to the engine with every optimization off.
+- **Image input at no cost to text**: the vision encoder holds no VRAM between images. Each image borrows the idle
+  compute buffer of the text model for the encode, so the expert cache and text speed stay as they are without vision.
 - **Drop-in server**: llama.cpp / OpenAI-compatible HTTP API, one PowerShell launcher, prebuilt Windows binaries.
 
 ## Quick start
@@ -62,12 +64,20 @@ next to `start-qwen4.ps1`. The CUDA 13 runtime is included.
 
 It listens on `http://127.0.0.1:8080`. Point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`.
 
+**4. Optional: image input.** Download `mmproj-F16.gguf` from the same model repository and pass it:
+
+```powershell
+.\start-qwen4.ps1 -Model D:\models\Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf -Mmproj D:\models\mmproj-F16.gguf
+```
+
+Images go in as `image_url` content parts (PNG, JPEG, WebP, BMP). See [Vision](#vision-an-encoder-that-holds-no-vram).
+
 ### Requirements
 
 | | |
 |---|---|
 | GPU | NVIDIA RTX 50 series (Blackwell, sm_120), 16 GB VRAM |
-| System RAM | about 26 GB free (the routed experts live in pinned host memory) |
+| System RAM | about 26 GB free (the routed experts live in pinned host memory); about 1 GB more with `-Mmproj` |
 | OS | Windows 10/11 x64 for the prebuilt release; the source builds wherever llama.cpp's CUDA backend builds |
 | Model | `Qwen4-35B-A3B-UD-Q4_K_XL` (2 GGUF parts) |
 
@@ -130,6 +140,26 @@ to where bytes live and when they move.
 The lent memory sits on CUDA virtual memory in 8 MiB spans and comes back zero-filled before any large batch or any
 KV cell past the limit is touched.
 
+### Vision: an encoder that holds no VRAM
+
+A vision encoder kept in VRAM takes about 1.1 GB from the expert cache for every token of text, whether or not an image
+ever arrives (measured: cache 7,029 → 5,923 MiB, decode about 4.5% slower). The encoder and the text model never compute
+at the same time, so they do not need separate memory.
+
+| Change | Switch | Effect |
+|---|---|---|
+| Encoder weights in pinned host RAM, memory borrowed per image | `AMB_VIS_SWAP` | the encoder's device buffers are address space only; an encode remaps the idle compute buffer of the text model under them, uploads the 858 MiB of weights in one copy, and hands the memory back. Remap about 5 ms, upload about 20 ms, return about 12 ms per image. Expert cache with vision loaded: 7,029 MiB, the same as without |
+| Image and its surrounding text in one batch | `AMB_VIS_ONE_BATCH` | an image that fits in a batch is decoded together with the text around it, so the experts are streamed once instead of twice: about 0.5 s less per image request |
+
+A 1920×1080 screenshot (2,071 prompt tokens) is in context in about 1.2 s and a 2560×1440 one (3,631 tokens) in about
+2.2 s, encode included. Text requests decode at the same speed and produce the same tokens as without `-Mmproj`.
+
+Images of any size are accepted. One above the model's limit of 4,096 image tokens (about 4.2 megapixels) is scaled down
+with its aspect ratio kept before encoding; images from 1×1 to 16,000×9,000 and shapes as extreme as 12,000×300 are part
+of the release gate. The borrowed memory is sized by the compute buffer, so a smaller context window lowers the largest
+image automatically (4,096 tokens at 128k, 3,584 at 64k to 90k, 2,744 at 32k, 1,607 at 16k); the server prints the limit
+at load.
+
 ### Data movement: no idle GPU while bytes travel
 
 | Change | Switch | Effect |
@@ -188,6 +218,7 @@ on the measured set.
 | *(none)* | default profile: copy drafting + MTP fallback, all engine switches |
 | `-NoCopy` | MTP drafting only |
 | `-Exact` | no drafter; output bit-identical to the engine with every switch off |
+| `-Mmproj <file>` | image input with the swapped encoder; combines with every profile (with `-Stock` the encoder stays in VRAM) |
 | `-Stock` | stock flags, no engine switches, for comparison |
 | `-Context 90000`, `-Port 8081` | context window and port |
 | `-DryRun` | print the command line and environment instead of starting |
@@ -203,12 +234,19 @@ Anything after the named options is passed to `llama-server` unchanged.
   as in stock llama.cpp. Runs repeat token for token.
 - **Memory lending:** debug switches verify every slot map (`AMB_ELASTIC_CHECK=1`) and poison every lent span
   (`AMB_ELASTIC_POISON=1`); both run clean with unchanged output in each release gate.
+- **Vision:** with `-Mmproj`, text requests produce the same tokens and the same draft counts as without it, in the
+  default and exact profiles. The swapped encoder gives the same image outputs as the encoder kept in VRAM; putting the
+  image and the text in one batch changes float rounding, as any change of batch shape does. A stress
+  set (image sizes from 1×1 to 16,000×9,000, extreme shapes, five file formats, several images per request, images inside
+  long prompts, multi-turn with a cached image, invalid image data) passes at context windows from 16k to 128k and with
+  the memory checks on.
 - **No change was kept on one run:** each was A/B tested against the build before it, interleaved, in one session.
 
 ## Release history
 
 | Version | What changed | Decode at ~42k |
 |---|---|---:|
+| [v1.5](https://github.com/0xE2E/qwen4-engine/releases/tag/v1.5) | image input with a vision encoder that holds no VRAM, image and text in one batch, fix for a crash on images above 2,116 tokens with the encoder in VRAM | same as v1.4 |
 | [v1.4](https://github.com/0xE2E/qwen4-engine/releases/tag/v1.4) | two small exact changes (short-row matvec at 2–4 tokens, threaded pool-mask fill), roofline placement of decode and prefill | same as v1.3 within noise |
 | [v1.3](https://github.com/0xE2E/qwen4-engine/releases/tag/v1.3) | copy drafting with a self-scoring gate, rollback fixes, fused hyper-connection gate | 163.8 |
 | [v1.2](https://github.com/0xE2E/qwen4-engine/releases/tag/v1.2) | expert ids published to mapped host memory | 136.4 |

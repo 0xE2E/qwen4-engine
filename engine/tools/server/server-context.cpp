@@ -1018,6 +1018,13 @@ static int process_mtmd_chunk(const server_slot & slot, mtmd::batch_ptr & mbatch
     return try_decode();
 }
 
+// AMB_VIS_ONE_BATCH=1 (default off): for causal models too, an mtmd chunk that fits is added to the batch of the text
+// around it (one decode, one upload of the experts) instead of being decoded on its own between two text batches
+static const bool amb_vis_one_batch = [] {
+    const char * s = getenv("AMB_VIS_ONE_BATCH");
+    return s != nullptr && strcmp(s, "1") == 0;
+}();
+
 // add an encoded mtmd chunk to the batch of the text tokens, instead of decoding it on its own like process_mtmd_chunk()
 // embd is the output of the encoder for this chunk
 // returns false if the batch is full
@@ -1308,9 +1315,17 @@ private:
             mmproj_usage_t_us = ggml_time_us() - t_start;
         }
 
+        // AMB_VIS_SWAP=1 (default off): the encoder holds no device memory between images, it borrows the idle compute
+        // buffer of the text model for each encode, so the fit does not charge it
+        const char * vis_swap_env = getenv("AMB_VIS_SWAP");
+        const bool vis_swap = has_mmproj && params_base.mmproj_use_gpu && vis_swap_env != nullptr && strcmp(vis_swap_env, "1") == 0;
+        if (vis_swap) {
+            SRV_INF("%s", "amb_vis_swap: AMB_VIS_SWAP=1: the mmproj is not charged to the device memory fit\n");
+        }
+
         // optionally fit mmproj memory usage
         // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        if (has_mmproj && params_base.fit_params && !is_resume && !vis_swap) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
@@ -1431,10 +1446,39 @@ private:
                 }
             }
 
+            // AMB_VIS_SWAP: the largest image must fit in what the text model can lend; lower the token limit until it does
+            if (vis_swap) {
+                const size_t lendable = llama_amb_lendable(ctx_tgt);
+                const size_t slack    = 36u * 1024 * 1024; // two buffers, each rounded up to whole 16 MiB mappings (<= 14) + 4 MiB guard
+                size_t need = 0;
+                for (int cap = mparams.image_max_tokens > 0 ? std::min(mparams.image_max_tokens, mmproj_usage.image_max_tokens) : mmproj_usage.image_max_tokens; ; cap = cap * 7 / 8) {
+                    if (lendable == 0 || cap < 64) {
+                        SRV_ERR("amb_vis_swap: the text model can lend %.0f MiB, not enough for the mmproj; AMB_VIS_SWAP=1 needs AMB_ELASTIC_COMPUTE=1\n", lendable / 1048576.0);
+                        return false;
+                    }
+                    mparams.image_max_tokens = cap;
+                    if (mparams.image_min_tokens > cap) {
+                        mparams.image_min_tokens = cap;
+                    }
+                    need = slack;
+                    for (auto & [dev, size] : mtmd_get_memory_usage(mmproj_path.c_str(), mparams).backend_mem_usage) {
+                        need += ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU ? size : 0;
+                    }
+                    if (need > slack && need <= lendable) {
+                        break;
+                    }
+                }
+                SRV_INF("amb_vis_swap: image_max_tokens = %d (model limit %d): up to %.0f MiB borrowed per image of %.0f MiB lendable\n",
+                        mparams.image_max_tokens, mmproj_usage.image_max_tokens, need / 1048576.0, lendable / 1048576.0);
+            }
+
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
                 return false;
+            }
+            if (mtmd_uses_vram_swap(mctx)) {
+                mtmd_set_vram_lender(mctx, ctx_tgt);
             }
             SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
 
@@ -4443,6 +4487,12 @@ private:
                             break;
                         }
 
+                        // AMB_VIS_ONE_BATCH: a chunk that fits goes into the batch with the text, see the loop below
+                        if (amb_vis_one_batch && (int64_t) batch.size() +
+                                (int64_t) mtmd_input_chunk_get_n_tokens(input_tokens.find_chunk(cur_token_idx).get()) <= (int64_t) n_batch) {
+                            break;
+                        }
+
                         // process the mtmd chunk
                         // note: it submits its own decode, potentially be async
                         //       so the timing is queued and flushed on the next sync
@@ -4486,7 +4536,34 @@ private:
                         // get next token to process
                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
                         if (cur_tok == LLAMA_TOKEN_NULL) {
-                            break; // end of text chunk
+                            if (!amb_vis_one_batch) {
+                                break; // end of text chunk
+                            }
+                            // AMB_VIS_ONE_BATCH: encode the chunk and add its embeddings after the text already in the batch;
+                            // one that does not fit waits for the next batch (or is decoded on its own if larger than a batch)
+                            const auto cur_token_idx = slot.prompt.n_tokens();
+                            const auto & chunk = input_tokens.find_chunk(cur_token_idx);
+                            if ((int64_t) batch.size() + (int64_t) mtmd_input_chunk_get_n_tokens(chunk.get()) > (int64_t) n_batch) {
+                                break;
+                            }
+                            float * embd = slot.mbatch ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                            if (!embd) {
+                                int32_t res = 0;
+                                queue_tasks.yield_to_queue([&]() {
+                                    res = encode_mtmd_chunk(slot, slot.mbatch, cur_token_idx);
+                                });
+                                embd = res == 0 ? mtmd_batch_get_output_embd(slot.mbatch.get(), chunk.get()) : nullptr;
+                            }
+                            if (!embd || !add_mtmd_chunk(slot, chunk.get(), embd, batch)) {
+                                SLT_ERR(slot, "%s", "failed to process mtmd chunk\n");
+                                batch.truncate(n_tokens_prev);
+                                send_error(slot, "failed to process mtmd chunk", ERROR_TYPE_SERVER);
+                                slot.release();
+                                return;
+                            }
+                            slot.prompt.tokens.push_back_placeholder(chunk.get());
+                            has_mtmd = true;
+                            continue;
                         }
 
                         // stop at the end of the shared prefix, the children are started from this state
@@ -4696,8 +4773,9 @@ private:
 
         // TODO @ngxson : dft model may have different n_embd than the tgt model, so we check & reject if that's the case
         // this case is not currently used by any models, but may need to be supported in the future
-        if (spec && batch.has_embd()) {
-            if (llama_model_n_embd_inp(model_dft) != llama_model_n_embd_inp(model_tgt)) {
+        // (drafters without a model of their own, like draft-mtp on the target's weights, have no model_dft)
+        if (spec && model_dft && batch.has_embd()) {
+            if (llama_model_n_embd_inp(model_dft) !=llama_model_n_embd_inp(model_tgt)) {
                 SRV_ERR("%s", "unsupported batch.has_embd + spec case\n");
                 throw std::runtime_error("unsupported batch.has_embd + spec case");
             }
